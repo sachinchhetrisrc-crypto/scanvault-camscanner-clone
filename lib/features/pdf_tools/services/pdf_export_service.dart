@@ -29,6 +29,22 @@ enum ExportQuality {
   final int jpegQuality;
 }
 
+class PdfCompressionResult {
+  const PdfCompressionResult({
+    required this.bytes,
+    required this.maxDim,
+    required this.jpegQuality,
+    required this.reachedTarget,
+  });
+
+  final Uint8List bytes;
+  final int maxDim;
+  final int jpegQuality;
+  final bool reachedTarget;
+
+  int get sizeBytes => bytes.length;
+}
+
 class PdfExportService {
   PdfExportService._();
 
@@ -41,10 +57,12 @@ class PdfExportService {
   static Future<Uint8List> generatePdfBytes(
     ScanDocument document, {
     ExportQuality quality = ExportQuality.high,
+    int? maxDimOverride,
+    int? jpegQualityOverride,
     String? password,
     List<ScanPage>? customPages,
+    List<Uint8List>? rawPageImages,
   }) async {
-    final pages = customPages ?? document.pages;
     final setup = document.pageSetup;
     final pdf = pw.Document(
       title: document.title,
@@ -58,13 +76,28 @@ class PdfExportService {
       );
     }
 
-    for (var i = 0; i < pages.length; i++) {
-      final page = pages[i];
-      final rawFile = File(page.processedPath);
-      if (!await rawFile.exists()) continue;
-      final rawBytes = await rawFile.readAsBytes();
+    final effMaxDim = maxDimOverride ?? quality.maxDim;
+    final effJpegQuality = jpegQualityOverride ?? quality.jpegQuality;
 
-      final compressed = _compressForExport(rawBytes, quality);
+    final sources = <Uint8List>[];
+    if (rawPageImages != null) {
+      sources.addAll(rawPageImages);
+    } else {
+      final pages = customPages ?? document.pages;
+      for (final page in pages) {
+        final rawFile = File(page.processedPath);
+        if (await rawFile.exists()) {
+          sources.add(await rawFile.readAsBytes());
+        }
+      }
+    }
+
+    for (var i = 0; i < sources.length; i++) {
+      final compressed = _compressBytes(
+        sources[i],
+        maxDim: effMaxDim,
+        jpegQuality: effJpegQuality,
+      );
       final imgMem = pw.MemoryImage(compressed.bytes);
 
       final format = _resolvePageFormat(
@@ -91,7 +124,7 @@ class PdfExportService {
                   pw.Align(
                     alignment: pw.Alignment.centerRight,
                     child: pw.Text(
-                      'Page ${i + 1} of ${pages.length}',
+                      'Page ${i + 1} of ${sources.length}',
                       style: const pw.TextStyle(
                         fontSize: 9,
                         color: PdfColors.grey700,
@@ -109,41 +142,164 @@ class PdfExportService {
     return pdf.save();
   }
 
+  /// Compresses a PDF locally so its total size is at or below [maxBytes]
+  /// (e.g. 200 KB / 500 KB / 1 MB for government or job portals) by binary-
+  /// searching JPEG quality across decreasing resolution tiers.
+  static Future<PdfCompressionResult> generatePdfUnderTargetSize(
+    ScanDocument document, {
+    required int maxBytes,
+    String? password,
+    List<ScanPage>? customPages,
+    List<Uint8List>? rawPageImages,
+  }) async {
+    final sources = <Uint8List>[];
+    if (rawPageImages != null) {
+      sources.addAll(rawPageImages);
+    } else {
+      final pages = customPages ?? document.pages;
+      for (final page in pages) {
+        final rawFile = File(page.processedPath);
+        if (await rawFile.exists()) {
+          sources.add(await rawFile.readAsBytes());
+        }
+      }
+    }
+
+    const dimTiers = [2000, 1500, 1180, 920, 720, 560, 440];
+    PdfCompressionResult? smallest;
+
+    for (final dim in dimTiers) {
+      // Quick check at lowest quality for this tier: if even q=24 exceeds target, step down resolution
+      final lowBytes = await generatePdfBytes(
+        document,
+        maxDimOverride: dim,
+        jpegQualityOverride: 24,
+        password: password,
+        rawPageImages: sources,
+      );
+      final lowRes = PdfCompressionResult(
+        bytes: lowBytes,
+        maxDim: dim,
+        jpegQuality: 24,
+        reachedTarget: lowBytes.length <= maxBytes,
+      );
+      if (smallest == null || lowRes.sizeBytes < smallest.sizeBytes) {
+        smallest = lowRes;
+      }
+      if (lowBytes.length > maxBytes) {
+        continue;
+      }
+
+      // Binary search highest quality in [24..92] that stays <= maxBytes
+      var lo = 24;
+      var hi = 92;
+      PdfCompressionResult best = lowRes;
+      while (lo <= hi) {
+        final mid = (lo + hi) ~/ 2;
+        final candidate = await generatePdfBytes(
+          document,
+          maxDimOverride: dim,
+          jpegQualityOverride: mid,
+          password: password,
+          rawPageImages: sources,
+        );
+        if (candidate.length <= maxBytes) {
+          best = PdfCompressionResult(
+            bytes: candidate,
+            maxDim: dim,
+            jpegQuality: mid,
+            reachedTarget: true,
+          );
+          lo = mid + 6;
+        } else {
+          hi = mid - 6;
+        }
+      }
+      return best;
+    }
+
+    return smallest ??
+        PdfCompressionResult(
+          bytes: await generatePdfBytes(
+            document,
+            quality: ExportQuality.low,
+            password: password,
+            rawPageImages: sources,
+          ),
+          maxDim: ExportQuality.low.maxDim,
+          jpegQuality: ExportQuality.low.jpegQuality,
+          reachedTarget: false,
+        );
+  }
+
+  /// Saves generated PDF to the app exports directory and returns its path and compression info.
+  static Future<({String path, PdfCompressionResult? compression, int sizeBytes})>
+      savePdfToDiskWithInfo(
+    ScanDocument document, {
+    ExportQuality quality = ExportQuality.high,
+    int? targetMaxBytes,
+    String? password,
+  }) async {
+    Uint8List bytes;
+    PdfCompressionResult? comp;
+    if (targetMaxBytes != null && targetMaxBytes > 0) {
+      comp = await generatePdfUnderTargetSize(
+        document,
+        maxBytes: targetMaxBytes,
+        password: password,
+      );
+      bytes = comp.bytes;
+    } else {
+      bytes = await generatePdfBytes(
+        document,
+        quality: quality,
+        password: password,
+      );
+    }
+    final suffix = password != null && password.trim().isNotEmpty ? '_locked' : '';
+    final path = await FileStorageService.instance.saveExportFile(
+      '${document.title}$suffix.pdf',
+      bytes,
+    );
+    return (path: path, compression: comp, sizeBytes: bytes.length);
+  }
+
   /// Saves generated PDF to the app exports directory and returns its path.
   static Future<String> savePdfToDisk(
     ScanDocument document, {
     ExportQuality quality = ExportQuality.high,
+    int? targetMaxBytes,
     String? password,
   }) async {
-    final bytes = await generatePdfBytes(
+    final res = await savePdfToDiskWithInfo(
       document,
       quality: quality,
+      targetMaxBytes: targetMaxBytes,
       password: password,
     );
-    final suffix = password != null && password.trim().isNotEmpty ? '_locked' : '';
-    return FileStorageService.instance.saveExportFile(
-      '${document.title}$suffix.pdf',
-      bytes,
-    );
+    return res.path;
   }
 
   /// Shares PDF through the native system share sheet.
-  static Future<void> sharePdf(
+  static Future<PdfCompressionResult?> sharePdf(
     ScanDocument document, {
     ExportQuality quality = ExportQuality.high,
+    int? targetMaxBytes,
     String? password,
   }) async {
-    final path = await savePdfToDisk(
+    final res = await savePdfToDiskWithInfo(
       document,
       quality: quality,
+      targetMaxBytes: targetMaxBytes,
       password: password,
     );
     await SharePlus.instance.share(
       ShareParams(
-        files: [XFile(path, mimeType: 'application/pdf')],
+        files: [XFile(res.path, mimeType: 'application/pdf')],
         subject: document.title,
       ),
     );
+    return res.compression;
   }
 
   /// Opens the native print dialog directly via `printing`.
@@ -345,16 +501,17 @@ class PdfExportService {
     return list;
   }
 
-  static ({Uint8List bytes, int width, int height}) _compressForExport(
-    Uint8List rawBytes,
-    ExportQuality quality,
-  ) {
+  static ({Uint8List bytes, int width, int height}) _compressBytes(
+    Uint8List rawBytes, {
+    required int maxDim,
+    required int jpegQuality,
+  }) {
     final decoded = img.decodeImage(rawBytes);
     if (decoded == null) return (bytes: rawBytes, width: 1000, height: 1400);
     var out = decoded;
-    final maxDim = decoded.width > decoded.height ? decoded.width : decoded.height;
-    if (maxDim > quality.maxDim) {
-      final scale = quality.maxDim / maxDim;
+    final currentMax = decoded.width > decoded.height ? decoded.width : decoded.height;
+    if (currentMax > maxDim) {
+      final scale = maxDim / currentMax;
       out = img.copyResize(
         decoded,
         width: (decoded.width * scale).round(),
@@ -363,7 +520,7 @@ class PdfExportService {
       );
     }
     return (
-      bytes: Uint8List.fromList(img.encodeJpg(out, quality: quality.jpegQuality)),
+      bytes: Uint8List.fromList(img.encodeJpg(out, quality: jpegQuality)),
       width: out.width,
       height: out.height,
     );

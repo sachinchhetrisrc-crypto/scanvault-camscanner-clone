@@ -29,6 +29,17 @@ class _PrivateVaultScreenState extends ConsumerState<PrivateVaultScreen> {
     _check();
   }
 
+  @override
+  void dispose() {
+    SecurityService.instance.setSecureScreen(false);
+    super.dispose();
+  }
+
+  Future<void> _applySecureFlag(bool unlocked) async {
+    final block = await SecurityService.instance.isVaultScreenshotBlockEnabled();
+    await SecurityService.instance.setSecureScreen(unlocked && block);
+  }
+
   Future<void> _check() async {
     final hasPin = await SecurityService.instance.hasPin();
     if (mounted) {
@@ -83,6 +94,7 @@ class _PrivateVaultScreenState extends ConsumerState<PrivateVaultScreen> {
                         _hasPin = true;
                         _unlocked = true;
                       });
+                      await _applySecureFlag(true);
                     }
                   },
                   icon: const Icon(Icons.lock_outline_rounded),
@@ -99,7 +111,10 @@ class _PrivateVaultScreenState extends ConsumerState<PrivateVaultScreen> {
       return LockScreen(
         title: 'Unlock Private Vault',
         subtitle: 'Authenticate locally to access locked documents',
-        onUnlocked: () => setState(() => _unlocked = true),
+        onUnlocked: () {
+          setState(() => _unlocked = true);
+          _applySecureFlag(true);
+        },
       );
     }
 
@@ -114,7 +129,10 @@ class _PrivateVaultScreenState extends ConsumerState<PrivateVaultScreen> {
           IconButton(
             tooltip: 'Lock Vault',
             icon: const Icon(Icons.lock_rounded),
-            onPressed: () => setState(() => _unlocked = false),
+            onPressed: () {
+              setState(() => _unlocked = false);
+              _applySecureFlag(false);
+            },
           ),
         ],
       ),

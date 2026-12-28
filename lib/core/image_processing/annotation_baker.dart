@@ -17,7 +17,10 @@ import 'image_filters.dart';
 class AnnotationBaker {
   AnnotationBaker._();
 
-  static Future<ImageProcessResult> renderFullPage(
+  /// Renders ONLY the base transformed & filtered page (crop, rotate, deskew,
+  /// filter, manual sliders) without annotations or watermarks so markup
+  /// editing stays 100% non-destructive.
+  static Future<ImageProcessResult> renderBasePage(
     ScanPage page, {
     int maxDimension = 2000,
     int jpegQuality = 88,
@@ -27,13 +30,17 @@ class AnnotationBaker {
       final fallback = File(page.processedPath);
       if (await fallback.exists()) {
         final b = await fallback.readAsBytes();
-        return ImageProcessResult(bytes: b, width: page.width, height: page.height);
+        return ImageProcessResult(
+          bytes: b,
+          width: page.width,
+          height: page.height,
+        );
       }
       return ImageProcessResult(bytes: Uint8List(0), width: 0, height: 0);
     }
 
     final srcBytes = await origFile.readAsBytes();
-    final baseResult = await ImageFilters.processInIsolate(
+    return ImageFilters.processInIsolate(
       ImageProcessRequest(
         sourceBytes: srcBytes,
         filter: page.filter,
@@ -47,8 +54,45 @@ class AnnotationBaker {
         jpegQuality: jpegQuality,
       ),
     );
+  }
 
-    if (page.annotations.isEmpty && !page.watermark.enabled) {
+  /// Renders the unfiltered original cropped/oriented page for Before/After comparison.
+  static Future<ImageProcessResult> renderOriginalComparison(
+    ScanPage page, {
+    int maxDimension = 1200,
+    int jpegQuality = 82,
+  }) async {
+    final origFile = File(page.originalPath);
+    if (!await origFile.exists()) {
+      return ImageProcessResult(bytes: Uint8List(0), width: 0, height: 0);
+    }
+    final srcBytes = await origFile.readAsBytes();
+    return ImageFilters.processInIsolate(
+      ImageProcessRequest(
+        sourceBytes: srcBytes,
+        filter: DocumentFilter.original,
+        rotationQuarter: page.rotationQuarter,
+        deskewDegrees: page.deskewDegrees,
+        cropCorners: page.cropCorners,
+        maxDimension: maxDimension,
+        jpegQuality: jpegQuality,
+      ),
+    );
+  }
+
+  static Future<ImageProcessResult> renderFullPage(
+    ScanPage page, {
+    int maxDimension = 2000,
+    int jpegQuality = 88,
+  }) async {
+    final baseResult = await renderBasePage(
+      page,
+      maxDimension: maxDimension,
+      jpegQuality: jpegQuality,
+    );
+
+    if (baseResult.bytes.isEmpty ||
+        (page.annotations.isEmpty && !page.watermark.enabled)) {
       return baseResult;
     }
 
@@ -64,7 +108,7 @@ class AnnotationBaker {
       }
     }
 
-    // Composite vector annotations, signatures, and watermark via ui.Canvas
+    // Composite vector annotations, solid redactions, signatures, and watermark via ui.Canvas
     final codec = await ui.instantiateImageCodec(workingBytes);
     final frame = await codec.getNextFrame();
     final baseImage = frame.image;
@@ -91,11 +135,13 @@ class AnnotationBaker {
       }
     }
 
-    // Draw freehand strokes, highlighters, text, and signatures
+    // Draw freehand strokes, highlighters, solid redactions, text, and signatures
     for (final item in page.annotations) {
       switch (item.type) {
         case AnnotationType.mosaic:
           continue; // Already baked at pixel level
+        case AnnotationType.solidRedact:
+          _drawSolidRedact(canvas, item, w, h);
         case AnnotationType.pen:
         case AnnotationType.highlighter:
           _drawStroke(canvas, item, w, h);
@@ -139,6 +185,23 @@ class AnnotationBaker {
       bytes: jpeg,
       width: rendered.width,
       height: rendered.height,
+    );
+  }
+
+  static void _drawSolidRedact(
+    Canvas canvas,
+    AnnotationItem item,
+    double w,
+    double h,
+  ) {
+    if (item.points.length < 2) return;
+    final p1 = Offset(item.points.first.dx * w, item.points.first.dy * h);
+    final p2 = Offset(item.points.last.dx * w, item.points.last.dy * h);
+    canvas.drawRect(
+      Rect.fromPoints(p1, p2),
+      Paint()
+        ..color = Color(item.colorValue).withValues(alpha: 1.0)
+        ..style = PaintingStyle.fill,
     );
   }
 

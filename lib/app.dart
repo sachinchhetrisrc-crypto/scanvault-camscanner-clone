@@ -41,6 +41,7 @@ class _ScanVaultAppState extends ConsumerState<ScanVaultApp>
 
   Future<void> _checkAppLock() async {
     final enabled = await SecurityService.instance.isAppLockEnabled();
+    await SecurityService.instance.setSecureScreen(enabled);
     if (mounted) {
       setState(() {
         _locked = enabled;
@@ -63,7 +64,10 @@ class _ScanVaultAppState extends ConsumerState<ScanVaultApp>
           ? const Scaffold(body: Center(child: CircularProgressIndicator()))
           : _locked
               ? LockScreen(
-                  onUnlocked: () => setState(() => _locked = false),
+                  onUnlocked: () {
+                    SecurityService.instance.setSecureScreen(false);
+                    setState(() => _locked = false);
+                  },
                 )
               : const HomeShell(),
     );

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:image/image.dart' as img;
@@ -47,6 +48,70 @@ class CvEngine {
       }
     }
 
+    return _detectFromGray(gray, w, h) ?? defaultCorners;
+  }
+
+  /// Fast live-preview document detection directly from a camera Y-plane (or
+  /// single-channel luma buffer). Returns null when no strong document quad is
+  /// present, allowing live overlays and corner-stability auto-shutter to skip
+  /// false positives.
+  static List<Offset>? detectDocumentCornersFromLuma(
+    Uint8List luma,
+    int width,
+    int height, {
+    int rowStride = 0,
+    int pixelStride = 1,
+    int maxDim = 180,
+    int rotateQuarterTurns = 0,
+  }) {
+    if (width < 16 || height < 16 || luma.isEmpty) return null;
+    final stride = rowStride <= 0 ? width * pixelStride : rowStride;
+    final scale = math.min(1.0, maxDim / math.max(width, height));
+    final sw = math.max(16, (width * scale).round());
+    final sh = math.max(16, (height * scale).round());
+
+    final sampled = List<double>.filled(sw * sh, 0);
+    for (var y = 0; y < sh; y++) {
+      final sy = ((y / sh) * height).floor().clamp(0, height - 1);
+      final rowOff = sy * stride;
+      for (var x = 0; x < sw; x++) {
+        final sx = ((x / sw) * width).floor().clamp(0, width - 1);
+        final idx = rowOff + sx * pixelStride;
+        sampled[y * sw + x] = idx < luma.length ? luma[idx].toDouble() : 0.0;
+      }
+    }
+
+    final corners = _detectFromGray(sampled, sw, sh);
+    if (corners == null) return null;
+
+    final q = ((rotateQuarterTurns % 4) + 4) % 4;
+    if (q == 0) return corners;
+    final rotated = corners.map((c) {
+      return switch (q) {
+        1 => Offset(1.0 - c.dy, c.dx),
+        2 => Offset(1.0 - c.dx, 1.0 - c.dy),
+        3 => Offset(c.dy, 1.0 - c.dx),
+        _ => c,
+      };
+    }).toList();
+    return orderCorners(rotated);
+  }
+
+  /// Returns true when every corner in [a] is within [threshold] (normalized
+  /// distance) of the matching corner in [b]. Used for stability auto-shutter.
+  static bool cornersAreClose(
+    List<Offset> a,
+    List<Offset> b, {
+    double threshold = 0.04,
+  }) {
+    if (a.length != 4 || b.length != 4) return false;
+    for (var i = 0; i < 4; i++) {
+      if ((a[i] - b[i]).distance > threshold) return false;
+    }
+    return true;
+  }
+
+  static List<Offset>? _detectFromGray(List<double> gray, int w, int h) {
     // 2. 5x5 Gaussian blur to suppress sensor noise and paper grain
     final blurred = _gaussianBlur5x5(gray, w, h);
 
@@ -58,21 +123,28 @@ class CvEngine {
 
     // 5. Find largest edge connected component and approximate quad
     final component = _largestEdgeComponent(dilated, w, h);
-    if (component.length < 40) return defaultCorners;
+    if (component.length < 40) return null;
 
     final hull = _convexHull(component);
-    if (hull.length < 4) return defaultCorners;
+    if (hull.length < 4) return null;
 
     final quad = _approximateQuad(hull, w, h);
-    if (quad == null) return defaultCorners;
+    if (quad == null) return null;
 
     final ordered = orderCorners(
-      quad.map((pt) => Offset((pt.dx / w).clamp(0.0, 1.0), (pt.dy / h).clamp(0.0, 1.0))).toList(),
+      quad
+          .map(
+            (pt) => Offset(
+              (pt.dx / w).clamp(0.0, 1.0),
+              (pt.dy / h).clamp(0.0, 1.0),
+            ),
+          )
+          .toList(),
     );
 
     final area = _polygonArea(ordered);
-    if (area < 0.10 || area > 0.995) {
-      return defaultCorners;
+    if (area < 0.10 || area > 0.96) {
+      return null;
     }
     return ordered;
   }

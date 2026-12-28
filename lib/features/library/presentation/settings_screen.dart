@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/providers/app_providers.dart';
 import '../../../core/storage/file_storage_service.dart';
 import '../../security/presentation/pin_setup_screen.dart';
+import '../../security/services/backup_crypto.dart';
 import '../../security/services/backup_service.dart';
 import '../../security/services/security_service.dart';
 import 'trash_screen.dart';
@@ -20,6 +21,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _appLock = false;
   bool _biometric = false;
   bool _canBiometric = false;
+  bool _vaultSecure = true;
   int _storageBytes = 0;
   bool _busyBackup = false;
 
@@ -34,6 +36,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final appLock = await SecurityService.instance.isAppLockEnabled();
     final bio = await SecurityService.instance.isBiometricEnabled();
     final canBio = await SecurityService.instance.canUseBiometrics();
+    final vaultSec = await SecurityService.instance.isVaultScreenshotBlockEnabled();
     final bytes = await FileStorageService.instance.totalStorageBytes();
     if (mounted) {
       setState(() {
@@ -41,20 +44,72 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         _appLock = appLock;
         _biometric = bio;
         _canBiometric = canBio;
+        _vaultSecure = vaultSec;
         _storageBytes = bytes;
       });
     }
   }
 
+  Future<String?> _promptPassphrase({
+    required String title,
+    required String hint,
+    String confirmLabel = 'Continue',
+    bool allowBlank = false,
+  }) async {
+    final ctrl = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          obscureText: true,
+          autofocus: true,
+          decoration: InputDecoration(
+            labelText: 'Passphrase',
+            helperText: hint,
+            prefixIcon: const Icon(Icons.key_rounded),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          if (allowBlank)
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(''),
+              child: const Text('Unencrypted .zip'),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _backupZip() async {
+    final pass = await _promptPassphrase(
+      title: 'Encrypt Backup?',
+      hint: 'Enter a passphrase for AES-256-GCM (.svbak), or export plain .zip.',
+      confirmLabel: 'Encrypt & Export',
+      allowBlank: true,
+    );
+    if (pass == null) return;
+
     setState(() => _busyBackup = true);
     try {
-      final result = await BackupService.createBackupZip(shareAfter: true);
+      final result = await BackupService.createBackupZip(
+        shareAfter: true,
+        password: pass,
+      );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Backed up ${result.fileCount} files (${FileStorageService.instance.formatBytes(result.sizeBytes)})',
+              '${result.encrypted ? 'Encrypted' : 'Backed up'} ${result.fileCount} files (${FileStorageService.instance.formatBytes(result.sizeBytes)})',
             ),
           ),
         );
@@ -76,7 +131,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Restore from Backup?'),
         content: const Text(
-          'Restoring will replace your current local library with the contents of the selected ScanVault .zip archive.',
+          'Restoring will replace your current local library with the selected .zip or encrypted .svbak archive.',
         ),
         actions: [
           TextButton(
@@ -94,7 +149,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
     setState(() => _busyBackup = true);
     try {
-      final count = await BackupService.restoreFromBackupZip();
+      final count = await BackupService.restoreFromBackupZip(
+        requestPassword: () => _promptPassphrase(
+          title: 'Decrypt Backup',
+          hint: 'Enter the passphrase used when creating this .svbak archive.',
+          confirmLabel: 'Decrypt & Restore',
+        ),
+      );
       if (count != null) {
         await ref.read(foldersProvider.notifier).refresh();
         await ref.read(documentsProvider.notifier).refresh();
@@ -105,6 +166,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             SnackBar(content: Text('Restored $count item(s) from backup')),
           );
         }
+      }
+    } on WrongBackupPasswordException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.toString())),
+        );
       }
     } catch (e) {
       if (mounted) {
@@ -208,6 +275,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         }
                       : null,
                 ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.screenshot_outlined),
+                  title: const Text('Block Screenshots in Vault'),
+                  subtitle: const Text('Enable Android FLAG_SECURE inside Private Vault'),
+                  value: _vaultSecure,
+                  onChanged: (v) async {
+                    await SecurityService.instance.setVaultScreenshotBlockEnabled(v);
+                    await _load();
+                  },
+                ),
               ],
             ),
           ),
@@ -218,9 +296,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             child: Column(
               children: [
                 ListTile(
-                  leading: const Icon(Icons.archive_rounded),
-                  title: const Text('Export Library Backup (.zip)'),
-                  subtitle: const Text('Save SQLite DB + all images locally'),
+                  leading: const Icon(Icons.enhanced_encryption_rounded),
+                  title: const Text('Export Library Backup (.svbak / .zip)'),
+                  subtitle: const Text('Optional AES-256-GCM encrypted offline archive'),
                   trailing: _busyBackup
                       ? const SizedBox(
                           width: 18,
@@ -233,8 +311,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.unarchive_rounded),
-                  title: const Text('Restore from Backup (.zip)'),
-                  subtitle: const Text('Import a previous ScanVault archive'),
+                  title: const Text('Restore from Backup (.svbak / .zip)'),
+                  subtitle: const Text('Import an encrypted or plain ScanVault archive'),
                   onTap: _busyBackup ? null : _restoreZip,
                 ),
                 const Divider(height: 1),
@@ -280,12 +358,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'ScanVault v1.0.0',
+                          'ScanVault v1.1.0',
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                         SizedBox(height: 2),
                         Text(
-                          '100% Offline • Zero AI • Zero Cloud • Classic CV & Local SQLite',
+                          '100% Offline • Zero AI • Zero Cloud • Classic CV & AES-256 Vault',
                           style: TextStyle(fontSize: 12, color: Colors.grey),
                         ),
                       ],

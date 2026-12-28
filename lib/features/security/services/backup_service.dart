@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -9,25 +10,32 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../../core/database/database_helper.dart';
 import '../../../core/storage/file_storage_service.dart';
+import 'backup_crypto.dart';
 
 class BackupResult {
   const BackupResult({
     required this.zipPath,
     required this.fileCount,
     required this.sizeBytes,
+    required this.encrypted,
   });
 
   final String zipPath;
   final int fileCount;
   final int sizeBytes;
+  final bool encrypted;
 }
 
 class BackupService {
   BackupService._();
 
   /// Exports the entire ScanVault library (SQLite DB + all images/signatures)
-  /// as a single local `.zip` archive.
-  static Future<BackupResult> createBackupZip({bool shareAfter = false}) async {
+  /// as a local `.zip` archive, OR as an AES-256-GCM encrypted `.svbak` file
+  /// when [password] is supplied.
+  static Future<BackupResult> createBackupZip({
+    bool shareAfter = false,
+    String? password,
+  }) async {
     final archive = Archive();
     int fileCount = 0;
 
@@ -46,7 +54,9 @@ class BackupService {
       await for (final entity in root.list(recursive: true, followLinks: false)) {
         if (entity is! File) continue;
         final rel = p.relative(entity.path, from: root.path);
-        if (rel.startsWith('exports${p.separator}') || rel.endsWith('.zip')) {
+        if (rel.startsWith('exports${p.separator}') ||
+            rel.endsWith('.zip') ||
+            rel.endsWith('.svbak')) {
           continue;
         }
         final bytes = await entity.readAsBytes();
@@ -56,39 +66,69 @@ class BackupService {
       }
     }
 
-    final encoded = ZipEncoder().encode(archive);
+    final zipRaw = Uint8List.fromList(ZipEncoder().encode(archive));
+    final trimmedPass = password?.trim() ?? '';
+    final isEncrypted = trimmedPass.isNotEmpty;
+
+    final Uint8List outputBytes = isEncrypted
+        ? await Isolate.run(() => BackupCrypto.encrypt(zipRaw, trimmedPass))
+        : zipRaw;
+
     final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
-    final zipPath = await FileStorageService.instance.saveExportFile(
-      'ScanVault_Backup_$stamp.zip',
-      Uint8List.fromList(encoded),
+    final ext = isEncrypted ? 'svbak' : 'zip';
+    final filePath = await FileStorageService.instance.saveExportFile(
+      'ScanVault_Backup_$stamp.$ext',
+      outputBytes,
     );
 
     if (shareAfter) {
       await SharePlus.instance.share(
         ShareParams(
-          files: [XFile(zipPath, mimeType: 'application/zip')],
-          subject: 'ScanVault Offline Backup',
+          files: [
+            XFile(
+              filePath,
+              mimeType: isEncrypted
+                  ? 'application/octet-stream'
+                  : 'application/zip',
+            ),
+          ],
+          subject: isEncrypted
+              ? 'ScanVault Encrypted Backup (.svbak)'
+              : 'ScanVault Offline Backup (.zip)',
         ),
       );
     }
 
     return BackupResult(
-      zipPath: zipPath,
+      zipPath: filePath,
       fileCount: fileCount,
-      sizeBytes: encoded.length,
+      sizeBytes: outputBytes.length,
+      encrypted: isEncrypted,
     );
   }
 
-  /// Restores database and media files from a user-selected `.zip` backup.
-  /// Returns the number of restored entries, or null if canceled.
-  static Future<int?> restoreFromBackupZip() async {
+  /// Restores database and media files from a user-selected `.zip` or
+  /// AES-256-GCM encrypted `.svbak` backup. If the archive is encrypted,
+  /// [requestPassword] is called to prompt the user for the passphrase.
+  static Future<int?> restoreFromBackupZip({
+    Future<String?> Function()? requestPassword,
+  }) async {
     final picked = await FilePicker.pickFiles(
       type: FileType.custom,
-      allowedExtensions: const ['zip'],
+      allowedExtensions: const ['zip', 'svbak'],
     );
     if (picked.isEmpty) return null;
 
-    final zipBytes = await picked.first.readAsBytes();
+    var zipBytes = await picked.first.readAsBytes();
+    if (BackupCrypto.isEncrypted(zipBytes)) {
+      final pass = await requestPassword?.call();
+      if (pass == null || pass.isEmpty) return null;
+      final encryptedEnvelope = zipBytes;
+      zipBytes = await Isolate.run(
+        () => BackupCrypto.decrypt(encryptedEnvelope, pass),
+      );
+    }
+
     final archive = ZipDecoder().decodeBytes(zipBytes);
     final root = await FileStorageService.instance.rootDir;
     final dbPath = await DatabaseHelper.instance.dbFilePath;

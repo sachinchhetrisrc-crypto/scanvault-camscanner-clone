@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -9,12 +10,39 @@ class SecurityService {
   SecurityService._();
   static final SecurityService instance = SecurityService._();
 
+  static const _channel = MethodChannel('com.scanvault.scanvault/security');
   static const _pinHashKey = 'sv_pin_hash';
   static const _pinSaltKey = 'sv_pin_salt';
   static const _appLockKey = 'sv_app_lock_enabled';
   static const _biometricKey = 'sv_biometric_enabled';
+  static const _vaultSecureKey = 'sv_vault_flag_secure';
 
   final LocalAuthentication _auth = LocalAuthentication();
+
+  Future<bool> isVaultScreenshotBlockEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_vaultSecureKey) ?? true;
+  }
+
+  Future<void> setVaultScreenshotBlockEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_vaultSecureKey, enabled);
+  }
+
+  /// Toggles Android WindowManager FLAG_SECURE (blocks screenshots and blurs
+  /// recents switcher preview). Safely no-ops on platforms without a handler.
+  Future<void> setSecureScreen(bool enabled) async {
+    try {
+      await _channel.invokeMethod<bool>(
+        'setSecureScreen',
+        {'enabled': enabled},
+      );
+    } on MissingPluginException {
+      // Non-Android / test environment
+    } on PlatformException {
+      // Ignore gracefully
+    }
+  }
 
   String _generateSalt() {
     final rng = Random.secure();

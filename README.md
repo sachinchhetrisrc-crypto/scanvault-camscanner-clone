@@ -1,8 +1,18 @@
+<p align="center">
+  <img src="assets/scanvault_icon.png" alt="ScanVault Logo" width="112" />
+</p>
+
 # ScanVault
 
 **100% Offline, Privacy-First Document Scanner for Android & iOS (Non-AI CamScanner Clone)**
 
 ScanVault replicates every core document scanning, classic computer vision enhancement, PDF management, annotation, and local vault feature of CamScanner—**strictly without AI, OCR cloud APIs, accounts, ads, or subscriptions.** Everything executes deterministically on-device.
+
+### What's New in v1.1.0
+- **Live Camera Edge-Detection Overlay & Stability Auto-Shutter:** Streams throttled YUV/BGRA preview frames to the pure-Dart Canny/quad detector off the UI thread, renders a glowing teal page contour live, and auto-captures once corners stay steady.
+- **Non-Destructive Annotation Layer, Solid Black/White Redaction & Undo/Redo:** Markup editor opens on a clean base layer so old strokes/signatures stay movable and removable; adds dragged opaque redaction rectangles (`Blackout`), full Undo/Redo stacks, and a press-and-hold **Before / After** compare toggle.
+- **Target File-Size PDF Compressor:** Locally binary-searches JPEG quality and resolution tiers to meet strict portal upload limits (`≤ 200 KB`, `≤ 500 KB`, `≤ 1 MB`, `≤ 2 MB`).
+- **Hardened Security & Custom Launcher Icon:** Android `FLAG_SECURE` screenshot/recents blocking in the Private Vault and App Lock screen, optional **AES-256-GCM + PBKDF2-HMAC-SHA256** encrypted offline backups (`.svbak`), and custom adaptive launcher icons for Android & iOS.
 
 ---
 

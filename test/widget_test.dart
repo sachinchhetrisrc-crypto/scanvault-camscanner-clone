@@ -7,9 +7,12 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:scanvault/core/image_processing/cv_engine.dart';
 import 'package:scanvault/core/image_processing/image_filters.dart';
 import 'package:scanvault/core/image_processing/stitch_service.dart';
+import 'package:scanvault/core/models/annotation_item.dart';
+import 'package:scanvault/core/models/scan_document.dart';
 import 'package:scanvault/core/models/scan_page.dart';
 import 'package:scanvault/features/pdf_tools/services/pdf_encryption.dart';
 import 'package:scanvault/features/pdf_tools/services/pdf_export_service.dart';
+import 'package:scanvault/features/security/services/backup_crypto.dart';
 
 Uint8List _makeSyntheticDocumentPng() {
   final canvas = img.Image(width: 400, height: 500);
@@ -36,6 +39,20 @@ Uint8List _makeSyntheticDocumentPng() {
     );
   }
   return Uint8List.fromList(img.encodePng(canvas));
+}
+
+Uint8List _makeSyntheticLumaBuffer(int width, int height) {
+  final luma = Uint8List(width * height);
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      final inside = x >= width * 0.16 &&
+          x <= width * 0.84 &&
+          y >= height * 0.12 &&
+          y <= height * 0.88;
+      luma[y * width + x] = inside ? 240 : 35;
+    }
+  }
+  return luma;
 }
 
 void main() {
@@ -66,6 +83,18 @@ void main() {
       final warped = CvEngine.perspectiveWarp(decoded, corners);
       expect(warped.width, greaterThan(200));
       expect(warped.height, greaterThan(250));
+    });
+
+    test('detects document quad directly from live camera luma plane', () {
+      final luma = _makeSyntheticLumaBuffer(200, 240);
+      final corners = CvEngine.detectDocumentCornersFromLuma(luma, 200, 240);
+      expect(corners, isNotNull);
+      expect(corners!.length, 4);
+      expect(CvEngine.cornersAreClose(corners, corners), isTrue);
+      expect(
+        CvEngine.cornersAreClose(corners, CvEngine.fullCorners, threshold: 0.02),
+        isFalse,
+      );
     });
   });
 
@@ -110,6 +139,23 @@ void main() {
     });
   });
 
+  group('Annotations', () {
+    test('serializes solidRedact annotation round-trip', () {
+      const item = AnnotationItem(
+        id: 'r1',
+        type: AnnotationType.solidRedact,
+        points: [Offset(0.1, 0.2), Offset(0.5, 0.4)],
+        colorValue: 0xFF000000,
+      );
+      final encoded = AnnotationItem.encodeList([item]);
+      final decoded = AnnotationItem.decodeList(encoded);
+      expect(decoded.length, 1);
+      expect(decoded.first.type, AnnotationType.solidRedact);
+      expect(decoded.first.points.length, 2);
+      expect(decoded.first.colorValue, 0xFF000000);
+    });
+  });
+
   group('PdfExportService & Encryption', () {
     test('parses complex page ranges safely', () {
       expect(
@@ -135,6 +181,41 @@ void main() {
       expect(text.contains('/Standard'), isTrue);
       expect(text.contains('/V 2'), isTrue);
       expect(text.contains('/R 3'), isTrue);
+    });
+
+    test('compresses PDF under target byte size', () async {
+      final now = DateTime.now();
+      final doc = ScanDocument(
+        id: 'd1',
+        title: 'Target Size Test',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final page = _makeSyntheticDocumentPng();
+      final result = await PdfExportService.generatePdfUnderTargetSize(
+        doc,
+        maxBytes: 120 * 1024,
+        rawPageImages: [page, page],
+      );
+      expect(result.reachedTarget, isTrue);
+      expect(result.sizeBytes, lessThanOrEqualTo(120 * 1024));
+    });
+  });
+
+  group('BackupCrypto (AES-256-GCM)', () {
+    test('encrypts and decrypts archive bytes and rejects wrong password', () {
+      final payload = Uint8List.fromList(utf8.encode('ScanVault offline DB backup payload'));
+      final encrypted = BackupCrypto.encrypt(payload, 'hunter2-vault');
+      expect(BackupCrypto.isEncrypted(encrypted), isTrue);
+      expect(encrypted, isNot(equals(payload)));
+
+      final decrypted = BackupCrypto.decrypt(encrypted, 'hunter2-vault');
+      expect(decrypted, equals(payload));
+
+      expect(
+        () => BackupCrypto.decrypt(encrypted, 'wrong-password'),
+        throwsA(isA<WrongBackupPasswordException>()),
+      );
     });
   });
 }

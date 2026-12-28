@@ -5,6 +5,7 @@ enum AnnotationType {
   pen,
   highlighter,
   mosaic,
+  solidRedact,
   text,
   signature,
 }

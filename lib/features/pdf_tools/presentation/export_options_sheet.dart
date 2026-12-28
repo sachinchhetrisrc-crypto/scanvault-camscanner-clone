@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/scan_document.dart';
+import '../../../core/storage/file_storage_service.dart';
 import '../services/pdf_export_service.dart';
 
 class ExportOptionsSheet extends StatefulWidget {
@@ -14,10 +15,19 @@ class ExportOptionsSheet extends StatefulWidget {
 
 class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
   ExportQuality _quality = ExportQuality.high;
+  int? _targetMaxBytes; // null = no limit; otherwise bytes (e.g. 200*1024)
   bool _encrypt = false;
   final _passwordCtrl = TextEditingController();
   bool _busy = false;
   String _status = '';
+
+  static const List<({String label, int? bytes})> _targetPresets = [
+    (label: 'None', bytes: null),
+    (label: '≤ 200 KB', bytes: 200 * 1024),
+    (label: '≤ 500 KB', bytes: 500 * 1024),
+    (label: '≤ 1 MB', bytes: 1024 * 1024),
+    (label: '≤ 2 MB', bytes: 2 * 1024 * 1024),
+  ];
 
   @override
   void dispose() {
@@ -52,6 +62,13 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
       _encrypt && _passwordCtrl.text.trim().isNotEmpty
           ? _passwordCtrl.text.trim()
           : null;
+
+  String get _summaryLabel {
+    if (_targetMaxBytes != null) {
+      return '${widget.document.pageCount} page(s) • Target ≤ ${FileStorageService.instance.formatBytes(_targetMaxBytes!)}';
+    }
+    return '${widget.document.pageCount} page(s) • ${_quality.label}';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -107,8 +124,29 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
                 children: ExportQuality.values.map((q) {
                   return ChoiceChip(
                     label: Text(q.label),
-                    selected: _quality == q,
-                    onSelected: (_) => setState(() => _quality = q),
+                    selected: _targetMaxBytes == null && _quality == q,
+                    onSelected: (_) => setState(() {
+                      _quality = q;
+                      _targetMaxBytes = null;
+                    }),
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Target File Size (Portal Compressor)',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _targetPresets.map((preset) {
+                  return ChoiceChip(
+                    label: Text(preset.label),
+                    selected: _targetMaxBytes == preset.bytes,
+                    onSelected: (_) =>
+                        setState(() => _targetMaxBytes = preset.bytes),
                   );
                 }).toList(),
               ),
@@ -137,38 +175,71 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
                 contentPadding: EdgeInsets.zero,
                 leading: const CircleAvatar(child: Icon(Icons.picture_as_pdf_rounded)),
                 title: const Text('Share as PDF'),
-                subtitle: Text('${widget.document.pageCount} page(s) • ${_quality.label}'),
+                subtitle: Text(_summaryLabel),
                 onTap: _busy
                     ? null
-                    : () => _run('Generating PDF...', () async {
-                          await PdfExportService.sharePdf(
-                            widget.document,
-                            quality: _quality,
-                            password: _effectivePassword,
-                          );
-                          if (context.mounted) Navigator.of(context).pop();
-                        }),
+                    : () => _run(
+                          _targetMaxBytes != null
+                              ? 'Compressing PDF to target size...'
+                              : 'Generating PDF...',
+                          () async {
+                            final comp = await PdfExportService.sharePdf(
+                              widget.document,
+                              quality: _quality,
+                              targetMaxBytes: _targetMaxBytes,
+                              password: _effectivePassword,
+                            );
+                            if (context.mounted) {
+                              Navigator.of(context).pop();
+                              if (comp != null) {
+                                final sz = FileStorageService.instance
+                                    .formatBytes(comp.sizeBytes);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      comp.reachedTarget
+                                          ? 'Compressed to $sz (${comp.jpegQuality}% quality, ${comp.maxDim}px)'
+                                          : 'Best effort: $sz (${comp.maxDim}px, min quality)',
+                                    ),
+                                  ),
+                                );
+                              }
+                            }
+                          },
+                        ),
               ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: const CircleAvatar(child: Icon(Icons.save_alt_rounded)),
                 title: const Text('Save PDF to Exports'),
-                subtitle: const Text('Store locally in app exports folder'),
+                subtitle: Text(_summaryLabel),
                 onTap: _busy
                     ? null
-                    : () => _run('Saving PDF...', () async {
-                          final path = await PdfExportService.savePdfToDisk(
-                            widget.document,
-                            quality: _quality,
-                            password: _effectivePassword,
-                          );
-                          if (context.mounted) {
-                            Navigator.of(context).pop();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text('Saved: $path')),
+                    : () => _run(
+                          _targetMaxBytes != null
+                              ? 'Compressing PDF to target size...'
+                              : 'Saving PDF...',
+                          () async {
+                            final res =
+                                await PdfExportService.savePdfToDiskWithInfo(
+                              widget.document,
+                              quality: _quality,
+                              targetMaxBytes: _targetMaxBytes,
+                              password: _effectivePassword,
                             );
-                          }
-                        }),
+                            if (context.mounted) {
+                              Navigator.of(context).pop();
+                              final sz = FileStorageService.instance
+                                  .formatBytes(res.sizeBytes);
+                              final extra = res.compression != null
+                                  ? ' (${res.compression!.jpegQuality}% q, ${res.compression!.maxDim}px)'
+                                  : '';
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('Saved $sz$extra')),
+                              );
+                            }
+                          },
+                        ),
               ),
               ListTile(
                 contentPadding: EdgeInsets.zero,

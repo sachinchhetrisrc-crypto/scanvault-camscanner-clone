@@ -32,7 +32,12 @@ class PageEditorScreen extends ConsumerStatefulWidget {
 
 class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
   late ScanPage _page;
+  final List<ScanPage> _undoStack = [];
+  final List<ScanPage> _redoStack = [];
+
   Uint8List? _previewBytes;
+  Uint8List? _originalCompareBytes;
+  bool _comparingOriginal = false;
   bool _rendering = false;
   int _activeTab = 0; // 0 = Filters, 1 = Adjust, 2 = Tools
 
@@ -43,6 +48,28 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
     _loadInitialPreview();
   }
 
+  void _pushUndo() {
+    _undoStack.add(_page);
+    if (_undoStack.length > 25) _undoStack.removeAt(0);
+    _redoStack.clear();
+  }
+
+  Future<void> _undo() async {
+    if (_undoStack.isEmpty || _rendering) return;
+    _redoStack.add(_page);
+    _page = _undoStack.removeLast();
+    _originalCompareBytes = null;
+    await _rerender();
+  }
+
+  Future<void> _redo() async {
+    if (_redoStack.isEmpty || _rendering) return;
+    _undoStack.add(_page);
+    _page = _redoStack.removeLast();
+    _originalCompareBytes = null;
+    await _rerender();
+  }
+
   Future<void> _loadInitialPreview() async {
     final f = File(_page.processedPath);
     if (await f.exists()) {
@@ -50,6 +77,24 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
       if (mounted) setState(() => _previewBytes = bytes);
     } else {
       await _rerender();
+    }
+  }
+
+  Future<void> _startCompare() async {
+    if (_originalCompareBytes == null) {
+      final res = await AnnotationBaker.renderOriginalComparison(_page);
+      if (res.bytes.isNotEmpty) {
+        _originalCompareBytes = res.bytes;
+      }
+    }
+    if (mounted && _originalCompareBytes != null) {
+      setState(() => _comparingOriginal = true);
+    }
+  }
+
+  void _endCompare() {
+    if (_comparingOriginal && mounted) {
+      setState(() => _comparingOriginal = false);
     }
   }
 
@@ -131,24 +176,36 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
       ),
     );
     if (corners != null) {
+      _pushUndo();
+      _originalCompareBytes = null;
       _page = _page.copyWith(cropCorners: corners);
       await _rerender(persist: true);
     }
   }
 
+  /// Opens the annotation editor on a CLEAN base layer (no previously baked
+  /// annotations/watermarks) so all existing marks remain 100% editable.
   Future<void> _openAnnotate([MarkupTool initial = MarkupTool.pen]) async {
-    await _rerender(persist: true);
-    if (!mounted) return;
+    setState(() => _rendering = true);
+    final baseRes = await AnnotationBaker.renderBasePage(
+      _page,
+      maxDimension: 1600,
+      jpegQuality: 88,
+    );
+    if (mounted) setState(() => _rendering = false);
+    if (!mounted || baseRes.bytes.isEmpty) return;
+
     final items = await Navigator.of(context).push<List<AnnotationItem>>(
       MaterialPageRoute(
         builder: (_) => AnnotationEditorScreen(
-          backgroundImagePath: _page.processedPath,
+          backgroundImageBytes: baseRes.bytes,
           initialAnnotations: _page.annotations,
           initialTool: initial,
         ),
       ),
     );
     if (items != null) {
+      _pushUndo();
       _page = _page.copyWith(annotations: items);
       await _rerender(persist: true);
     }
@@ -161,6 +218,7 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
       builder: (_) => WatermarkSheet(initial: _page.watermark),
     );
     if (wm != null) {
+      _pushUndo();
       _page = _page.copyWith(watermark: wm);
       await _rerender(persist: true);
     }
@@ -173,6 +231,10 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final activeBytes = _comparingOriginal && _originalCompareBytes != null
+        ? _originalCompareBytes
+        : _previewBytes;
+
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -181,11 +243,23 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
         title: const Text('Edit Page'),
         actions: [
           IconButton(
+            tooltip: 'Undo',
+            icon: const Icon(Icons.undo_rounded),
+            onPressed: _undoStack.isEmpty || _rendering ? null : _undo,
+          ),
+          IconButton(
+            tooltip: 'Redo',
+            icon: const Icon(Icons.redo_rounded),
+            onPressed: _redoStack.isEmpty || _rendering ? null : _redo,
+          ),
+          IconButton(
             tooltip: 'Rotate Left 90°',
             icon: const Icon(Icons.rotate_left_rounded),
             onPressed: _rendering
                 ? null
                 : () {
+                    _pushUndo();
+                    _originalCompareBytes = null;
                     _page = _page.copyWith(
                       rotationQuarter: (_page.rotationQuarter + 3) % 4,
                     );
@@ -198,6 +272,8 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
             onPressed: _rendering
                 ? null
                 : () {
+                    _pushUndo();
+                    _originalCompareBytes = null;
                     _page = _page.copyWith(
                       rotationQuarter: (_page.rotationQuarter + 1) % 4,
                     );
@@ -215,19 +291,19 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
       ),
       body: Column(
         children: [
-          // Live Preview
+          // Live Preview with Press-and-Hold Before/After Compare
           Expanded(
             child: Stack(
               fit: StackFit.expand,
               children: [
-                if (_previewBytes != null)
+                if (activeBytes != null)
                   InteractiveViewer(
                     minScale: 1,
                     maxScale: 4,
                     child: Center(
                       child: Padding(
                         padding: const EdgeInsets.all(14),
-                        child: Image.memory(_previewBytes!, fit: BoxFit.contain),
+                        child: Image.memory(activeBytes, fit: BoxFit.contain),
                       ),
                     ),
                   )
@@ -235,6 +311,53 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
                   const Center(
                     child: CircularProgressIndicator(color: Colors.tealAccent),
                   ),
+
+                // Before/After Compare Hold Button
+                if (_previewBytes != null)
+                  Positioned(
+                    right: 14,
+                    bottom: 14,
+                    child: GestureDetector(
+                      onTapDown: (_) => _startCompare(),
+                      onTapUp: (_) => _endCompare(),
+                      onTapCancel: _endCompare,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _comparingOriginal
+                              ? Colors.tealAccent
+                              : Colors.black.withValues(alpha: 0.7),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: Colors.tealAccent.withValues(alpha: 0.8),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.compare_rounded,
+                              size: 16,
+                              color: _comparingOriginal ? Colors.black : Colors.white,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              _comparingOriginal ? 'ORIGINAL' : 'Hold Compare',
+                              style: TextStyle(
+                                color: _comparingOriginal ? Colors.black : Colors.white,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+
                 if (_rendering)
                   Container(
                     color: Colors.black38,
@@ -316,6 +439,7 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
                   ),
                   side: BorderSide.none,
                   onSelected: (_) {
+                    _pushUndo();
                     setState(() => _page = _page.copyWith(filter: f));
                     _rerender();
                   },
@@ -351,6 +475,7 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
             value: _page.brightness,
             min: -0.6,
             max: 0.6,
+            onChangeStart: (_) => _pushUndo(),
             onChanged: (v) => setState(() => _page = _page.copyWith(brightness: v)),
             onChangeEnd: (_) => _rerender(),
           ),
@@ -359,6 +484,7 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
             value: _page.contrast,
             min: -0.5,
             max: 0.6,
+            onChangeStart: (_) => _pushUndo(),
             onChanged: (v) => setState(() => _page = _page.copyWith(contrast: v)),
             onChangeEnd: (_) => _rerender(),
           ),
@@ -367,6 +493,7 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
             value: _page.sharpness,
             min: 0.0,
             max: 1.0,
+            onChangeStart: (_) => _pushUndo(),
             onChanged: (v) => setState(() => _page = _page.copyWith(sharpness: v)),
             onChangeEnd: (_) => _rerender(),
           ),
@@ -375,8 +502,12 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
             value: _page.deskewDegrees,
             min: -15.0,
             max: 15.0,
+            onChangeStart: (_) => _pushUndo(),
             onChanged: (v) => setState(() => _page = _page.copyWith(deskewDegrees: v)),
-            onChangeEnd: (_) => _rerender(),
+            onChangeEnd: (_) {
+              _originalCompareBytes = null;
+              _rerender();
+            },
           ),
         ],
       ),
@@ -412,8 +543,13 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
             onTap: () => _openAnnotate(MarkupTool.pen),
           ),
           _ToolAction(
+            icon: Icons.rectangle_rounded,
+            label: 'Blackout',
+            onTap: () => _openAnnotate(MarkupTool.solidRedact),
+          ),
+          _ToolAction(
             icon: Icons.blur_on_rounded,
-            label: 'Redact',
+            label: 'Mosaic',
             onTap: () => _openAnnotate(MarkupTool.mosaic),
           ),
         ],
@@ -428,6 +564,7 @@ class _SliderRow extends StatelessWidget {
     required this.value,
     required this.min,
     required this.max,
+    required this.onChangeStart,
     required this.onChanged,
     required this.onChangeEnd,
   });
@@ -436,6 +573,7 @@ class _SliderRow extends StatelessWidget {
   final double value;
   final double min;
   final double max;
+  final ValueChanged<double> onChangeStart;
   final ValueChanged<double> onChanged;
   final ValueChanged<double> onChangeEnd;
 
@@ -457,6 +595,7 @@ class _SliderRow extends StatelessWidget {
               value: value.clamp(min, max),
               min: min,
               max: max,
+              onChangeStart: onChangeStart,
               onChanged: onChanged,
               onChangeEnd: onChangeEnd,
             ),

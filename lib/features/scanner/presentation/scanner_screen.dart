@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
@@ -6,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../../../core/image_processing/cv_engine.dart';
 import '../../../core/image_processing/stitch_service.dart';
 import '../../../core/models/scan_document.dart';
 import '../../../core/models/scan_page.dart';
@@ -66,9 +69,17 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
   // ID card buffer
   Uint8List? _idFrontBytes;
 
-  // Simple non-AI auto-shutter stability countdown
-  Timer? _autoShutterTimer;
-  int _autoCountdown = 0;
+  // Live classic CV edge detection & corner-stability auto-shutter
+  bool _isStreaming = false;
+  bool _detectingFrame = false;
+  DateTime _lastDetectAt = DateTime.fromMillisecondsSinceEpoch(0);
+  List<Offset>? _liveCorners;
+  List<Offset>? _lastStableCorners;
+  int _stableFrames = 0;
+  static const int _stableFramesRequired = 3;
+
+  bool get _supportsLiveOverlay =>
+      _mode == ScanMode.single || _mode == ScanMode.batch;
 
   @override
   void initState() {
@@ -83,7 +94,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _autoShutterTimer?.cancel();
+    _stopImageStream();
     _controller?.dispose();
     super.dispose();
   }
@@ -93,6 +104,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
     final ctrl = _controller;
     if (ctrl == null || !ctrl.value.isInitialized) return;
     if (state == AppLifecycleState.inactive) {
+      _stopImageStream();
       ctrl.dispose();
       _controller = null;
     } else if (state == AppLifecycleState.resumed && _mode != ScanMode.qr) {
@@ -113,13 +125,16 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
         return;
       }
 
+      await _stopImageStream();
       await _controller?.dispose();
       final desc = _cameras[_selectedCameraIdx % _cameras.length];
       final ctrl = CameraController(
         desc,
         _resolution,
         enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.jpeg,
+        imageFormatGroup: Platform.isIOS
+            ? ImageFormatGroup.bgra8888
+            : ImageFormatGroup.yuv420,
       );
       _controller = ctrl;
       await ctrl.initialize();
@@ -130,6 +145,9 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
           _errorMessage = '';
         });
       }
+      if (_supportsLiveOverlay) {
+        await _startImageStream();
+      }
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -138,6 +156,88 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
         });
       }
     }
+  }
+
+  Future<void> _startImageStream() async {
+    final ctrl = _controller;
+    if (ctrl == null || !ctrl.value.isInitialized || _isStreaming) return;
+    if (ctrl.value.isStreamingImages) {
+      _isStreaming = true;
+      return;
+    }
+    try {
+      await ctrl.startImageStream(_onPreviewFrame);
+      _isStreaming = true;
+    } catch (_) {
+      _isStreaming = false;
+    }
+  }
+
+  Future<void> _stopImageStream() async {
+    final ctrl = _controller;
+    if (ctrl == null || !ctrl.value.isInitialized || !_isStreaming) return;
+    try {
+      if (ctrl.value.isStreamingImages) {
+        await ctrl.stopImageStream();
+      }
+    } catch (_) {}
+    _isStreaming = false;
+  }
+
+  void _onPreviewFrame(CameraImage image) {
+    if (!mounted || _busy || !_supportsLiveOverlay || _detectingFrame) return;
+    final now = DateTime.now();
+    if (now.difference(_lastDetectAt).inMilliseconds < 400) return;
+    _lastDetectAt = now;
+    _detectingFrame = true;
+
+    final plane = image.planes.first;
+    final bytes = Uint8List.fromList(plane.bytes);
+    final width = image.width;
+    final height = image.height;
+    final rowStride = plane.bytesPerRow;
+    final pixelStride = plane.bytesPerPixel ?? 1;
+    final sensorOrient = _controller?.description.sensorOrientation ?? 0;
+    final quarters = ((sensorOrient / 90).round()) % 4;
+
+    Isolate.run(() {
+      return CvEngine.detectDocumentCornersFromLuma(
+        bytes,
+        width,
+        height,
+        rowStride: rowStride,
+        pixelStride: pixelStride,
+        maxDim: 160,
+        rotateQuarterTurns: quarters,
+      );
+    }).then((corners) {
+      if (!mounted) return;
+      bool shouldAutoCapture = false;
+      setState(() {
+        _liveCorners = corners;
+        if (corners != null) {
+          if (_lastStableCorners != null &&
+              CvEngine.cornersAreClose(_lastStableCorners!, corners)) {
+            _stableFrames++;
+          } else {
+            _stableFrames = 1;
+          }
+          _lastStableCorners = corners;
+          if (_autoShutter && _stableFrames >= _stableFramesRequired && !_busy) {
+            shouldAutoCapture = true;
+            _stableFrames = 0;
+          }
+        } else {
+          _lastStableCorners = null;
+          _stableFrames = 0;
+        }
+      });
+      if (shouldAutoCapture) {
+        _capture();
+      }
+    }).catchError((_) {}).whenComplete(() {
+      _detectingFrame = false;
+    });
   }
 
   void _cycleFlash() async {
@@ -164,22 +264,12 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
       };
 
   void _toggleAutoShutter() {
-    setState(() => _autoShutter = !_autoShutter);
-    _autoShutterTimer?.cancel();
-    if (_autoShutter) {
-      _autoCountdown = 3;
-      _autoShutterTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-        if (!mounted || !_autoShutter || _busy || _mode == ScanMode.qr) {
-          return;
-        }
-        setState(() => _autoCountdown--);
-        if (_autoCountdown <= 0) {
-          _autoCountdown = 3;
-          _capture();
-        }
-      });
-    } else {
-      setState(() => _autoCountdown = 0);
+    setState(() {
+      _autoShutter = !_autoShutter;
+      _stableFrames = 0;
+    });
+    if (_autoShutter && _supportsLiveOverlay) {
+      _startImageStream();
     }
   }
 
@@ -208,8 +298,12 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
     final ctrl = _controller;
     if (ctrl == null || !ctrl.value.isInitialized) return;
 
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _stableFrames = 0;
+    });
     try {
+      await _stopImageStream();
       final shot = await ctrl.takePicture();
       final bytes = await shot.readAsBytes();
       await _handleCapturedBytes(bytes);
@@ -220,7 +314,12 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
         );
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+        if (_supportsLiveOverlay) {
+          await _startImageStream();
+        }
+      }
     }
   }
 
@@ -364,17 +463,29 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
 
   Future<void> _switchMode(ScanMode mode) async {
     if (mode == ScanMode.qr) {
+      await _stopImageStream();
+      if (!mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => const QrScannerScreen()),
       );
+      if (mounted && _supportsLiveOverlay) {
+        await _startImageStream();
+      }
       return;
     }
     setState(() {
       _mode = mode;
+      _liveCorners = null;
+      _lastStableCorners = null;
+      _stableFrames = 0;
       if (mode != ScanMode.idCard) _idFrontBytes = null;
     });
     if (_controller == null) {
       await _initCamera();
+    } else if (_supportsLiveOverlay) {
+      await _startImageStream();
+    } else {
+      await _stopImageStream();
     }
   }
 
@@ -481,8 +592,22 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
                   if (_mode == ScanMode.book)
                     const IgnorePointer(child: _BookOverlay()),
 
-                  // Auto shutter countdown badge
-                  if (_autoShutter && _autoCountdown > 0 && initialized)
+                  // Live classic CV document boundary overlay
+                  if (_supportsLiveOverlay &&
+                      initialized &&
+                      _liveCorners != null)
+                    IgnorePointer(
+                      child: CustomPaint(
+                        painter: _LiveEdgeOverlayPainter(
+                          corners: _liveCorners!,
+                          stabilityRatio:
+                              (_stableFrames / _stableFramesRequired).clamp(0.0, 1.0),
+                        ),
+                      ),
+                    ),
+
+                  // Auto shutter / edge lock status badge
+                  if (_supportsLiveOverlay && initialized && (_autoShutter || _liveCorners != null))
                     Positioned(
                       top: 16,
                       right: 16,
@@ -492,13 +617,20 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
                           vertical: 6,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.tealAccent.withValues(alpha: 0.9),
+                          color: _liveCorners != null
+                              ? Colors.tealAccent.withValues(alpha: 0.92)
+                              : Colors.black54,
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: Text(
-                          'Auto: ${_autoCountdown}s',
-                          style: const TextStyle(
-                            color: Colors.black,
+                          _liveCorners == null
+                              ? 'Auto: Align document'
+                              : _autoShutter
+                                  ? 'Steady ${(100 * (_stableFrames / _stableFramesRequired).clamp(0.0, 1.0)).round()}%'
+                                  : 'Page detected',
+                          style: TextStyle(
+                            color: _liveCorners != null ? Colors.black : Colors.white,
+                            fontSize: 11.5,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
@@ -840,4 +972,68 @@ class _BookSpinePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class _LiveEdgeOverlayPainter extends CustomPainter {
+  const _LiveEdgeOverlayPainter({
+    required this.corners,
+    required this.stabilityRatio,
+  });
+
+  final List<Offset> corners;
+  final double stabilityRatio;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (corners.length != 4) return;
+    final pts = corners
+        .map((c) => Offset(c.dx * size.width, c.dy * size.height))
+        .toList();
+
+    final path = Path()
+      ..moveTo(pts[0].dx, pts[0].dy)
+      ..lineTo(pts[1].dx, pts[1].dy)
+      ..lineTo(pts[2].dx, pts[2].dy)
+      ..lineTo(pts[3].dx, pts[3].dy)
+      ..close();
+
+    final accent = Color.lerp(
+          Colors.tealAccent,
+          const Color(0xFF00E676),
+          stabilityRatio,
+        ) ??
+        Colors.tealAccent;
+
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = accent.withValues(alpha: 0.16 + 0.12 * stabilityRatio)
+        ..style = PaintingStyle.fill,
+    );
+
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = accent
+        ..strokeWidth = 2.6 + stabilityRatio * 1.4
+        ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round,
+    );
+
+    final dotPaint = Paint()..color = accent;
+    final ringPaint = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0;
+
+    for (final pt in pts) {
+      canvas.drawCircle(pt, 6.5, dotPaint);
+      canvas.drawCircle(pt, 6.5, ringPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _LiveEdgeOverlayPainter oldDelegate) =>
+      oldDelegate.corners != corners ||
+      oldDelegate.stabilityRatio != stabilityRatio;
 }
