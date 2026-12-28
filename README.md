@@ -1,0 +1,116 @@
+# ScanVault
+
+**100% Offline, Privacy-First Document Scanner for Android & iOS (Non-AI CamScanner Clone)**
+
+ScanVault replicates every core document scanning, classic computer vision enhancement, PDF management, annotation, and local vault feature of CamScanner—**strictly without AI, OCR cloud APIs, accounts, ads, or subscriptions.** Everything executes deterministically on-device.
+
+---
+
+## Features
+
+### Camera & Scanning Modes
+- **Single & Batch Scan Mode:** Capture a single document or continuously scan multi-page packets with a live thumbnail counter.
+- **ID Card / Passport Mode:** Guided Front & Back overlay that automatically stitches both sides onto a crisp printable **A4** page.
+- **Book Mode:** Center-spine alignment overlay with interactive split-line preview that cleanly splits 2-page spreads into sequential pages.
+- **QR Code & Barcode Scanner:** Offline scanner (URL, Wi-Fi, Contact/vCard, Text) with copy/open actions and local scan history, plus a built-in **QR Code Generator** (save PNG / share).
+- **Multi-Source Import:** Import multiple photos from Gallery or import existing `.pdf` files directly into your offline library via native PDF rasterization.
+- **Camera Controls:** Flash cycle (Auto / On / Off / Torch), 3×3 alignment grid, resolution selector (480p / 720p / 1080p / MAX), camera flip, and Auto/Manual shutter toggle.
+
+### Classic Computer Vision & Image Processing (Zero AI)
+- **Automatic Edge Detection & Perspective Crop:** Pure-Dart classic CV pipeline implemented off the UI thread (`Isolate.run`):
+  1. Grayscale conversion + 5×5 Gaussian blur
+  2. **Canny edge detection** (Sobel gradients + Non-Maximum Suppression + adaptive double-threshold hysteresis)
+  3. 3×3 morphological dilation & largest connected-component extraction
+  4. **Andrew's monotone chain convex hull** + **Douglas-Peucker** quadrilateral approximation
+  5. Exact 3×3 projective **homography solver** (Gaussian elimination with partial pivoting) + bilinear inverse perspective warp
+- **Interactive 4-Corner Crop:** Draggable handles paired with a live **magnifying loupe** and crosshair for pixel-accurate corner placement.
+- **Classic Document Filters:**
+  - `Original`
+  - `Lighten`
+  - `Magic Color` (percentile white-balance stretch + contrast S-curve + saturation boost + unsharp mask)
+  - `Grayscale`
+  - `B&W` (**Bradley-Roth integral-image adaptive thresholding** in $O(W \times H)$ time)
+  - `Eco` (ink-saving high-contrast whitening)
+  - **"Apply Filter to All Pages"** batch action
+- **Manual Adjustments:** Sliders for Brightness, Contrast, Sharpness, 90° left/right rotation, and fine-tuning **Deskew** (-15° to +15°).
+
+### Editing, Annotations & Page Management
+- **E-Signatures:** Draw signatures with custom pen color and stroke thickness, store reusable transparent PNGs locally, and place/resize/rotate them on any page.
+- **Custom Watermarks:** Single or tiled text watermarks with customizable text, color, font size, opacity, and rotation angle.
+- **Markup & Redaction:** Freehand pen, translucent highlighter, draggable/rotatable text boxes, and a **pixel-level mosaic redaction brush** to permanently obscure sensitive info.
+- **Page Manager & Setup:** Drag-and-drop reordering, add pages from camera/gallery, duplicate/delete pages, and per-document page setup (**A4, Letter, Legal, Business Card, Auto-Fit**, portrait/landscape, custom margins, and page numbering).
+
+### PDF & Export Tools
+- **Export as PDF:** Multi-page PDF generation with selectable quality (`Original`, `High`, `Medium`, `Low / Email`).
+- **PDF Password Protection:** Offline **ISO 32000-1 V2/R3 (128-bit RC4)** encryption implemented directly in Dart via `ScanVaultPdfEncryption`.
+- **Merge & Split PDFs:** Drag-and-drop document merger and range-based page splitter (e.g. `1-3, 5`).
+- **Export as Images:** Save individual pages as JPG/PNG to gallery, or stitch all pages vertically into one **Long Image**.
+- **Print & Share:** Direct system printing (`printing`) and native share sheet (`share_plus`).
+
+### Library, Security & Offline Backup
+- **Library Organization:** Grid/List toggle, Search by name or tag, Sort (Date modified, Date created, Name, Size), nested **Folders & Subfolders**, custom **Tags**, and multi-select batch actions (Move, Copy, Merge, Share, Trash).
+- **Trash / Recycle Bin:** Soft-delete with Restore, Permanent Delete, and Empty Trash.
+- **Security & Privacy:** App-level lock and **Private Vault** folder gated by salted SHA-256 PIN + Biometrics (Fingerprint / Face ID via `local_auth`).
+- **Offline ZIP Backup & Restore:** Archive the entire SQLite database and media files into a single `.zip` file and restore anytime.
+
+---
+
+## Architecture
+
+Feature-first clean structure under `lib/`:
+
+```text
+lib/
+├── main.dart
+├── app.dart
+├── core/
+│   ├── database/          # SQLite schema & CRUD (sqflite)
+│   ├── image_processing/  # Canny edge detection, homography warp, filters, stitcher, annotation baker
+│   ├── models/            # Document, Page, Folder, Annotation, Watermark, PageSetup, Signature, QR
+│   ├── providers/         # Riverpod 3 Notifier state management
+│   ├── storage/           # Local app documents directory manager
+│   └── theme/             # Material 3 Light & Dark themes
+└── features/
+    ├── scanner/           # Camera UI, Single/Batch/ID/Book modes, Import, QR Scanner & Generator
+    ├── editor/            # Crop + magnifying loupe, Page Editor, Annotations, E-Signature, Watermark, Page Setup
+    ├── pdf_tools/         # ISO 32000-1 PDF encryption, Export/Print/Share, Merge & Split
+    ├── library/           # HomeShell, Library (Grid/List/Folders/Tags), Trash, Settings
+    └── security/          # Salted SHA-256 PIN, local_auth Biometrics, Private Vault, ZIP Backup/Restore
+```
+
+---
+
+## Getting Started
+
+### Prerequisites
+- Flutter SDK `>= 3.24` (tested & verified on **Flutter 3.50.0 / Dart 3.14.0**)
+- Android Studio / Xcode with platform SDKs configured
+- Android `minSdk = 23` (pre-configured in `android/app/build.gradle.kts`)
+
+### Install Dependencies & Verify
+```bash
+flutter pub get
+flutter analyze
+flutter test
+```
+
+### Build Release Binaries
+```bash
+# Android APK
+flutter build apk --release
+
+# Android App Bundle (Play Store)
+flutter build appbundle --release
+
+# iOS (macOS required)
+flutter build ios --release
+```
+
+### Permissions Configured
+- **Android (`android/app/src/main/AndroidManifest.xml`):** `CAMERA`, `READ_MEDIA_IMAGES`, `READ_EXTERNAL_STORAGE` (≤32), `WRITE_EXTERNAL_STORAGE` (≤29), `USE_BIOMETRIC`, `USE_FINGERPRINT`, and HTTP/HTTPS `<queries>`. `MainActivity` extends `FlutterFragmentActivity` for `local_auth`.
+- **iOS (`ios/Runner/Info.plist`):** `NSCameraUsageDescription`, `NSPhotoLibraryUsageDescription`, `NSPhotoLibraryAddUsageDescription`, `NSFaceIDUsageDescription`, `UIFileSharingEnabled`, and `LSSupportsOpeningDocumentsInPlace`.
+
+---
+
+## Privacy Guarantee
+ScanVault does **not** include any analytics SDKs, ad networks, AI inference endpoints, or cloud sync backends. Zero data leaves your device unless you explicitly choose to share or export a file.
