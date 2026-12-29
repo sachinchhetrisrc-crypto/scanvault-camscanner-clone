@@ -8,6 +8,13 @@
 
 ScanVault replicates every core document scanning, classic computer vision enhancement, PDF management, annotation, and local vault feature of CamScanner—**strictly without AI, OCR cloud APIs, accounts, ads, or subscriptions.** Everything executes deterministically on-device.
 
+### What's New in v1.2.0
+- **No Shadow Filter (`DocumentFilter.shadowRemoval`):** O(W×H) integral-image illumination-division filter that removes harsh phone shadows while keeping paper crisp.
+- **One-Tap Classic Auto-Deskew:** Horizontal projection-profile variance maximization over `-12°..+12°` straightens tilted text lines automatically.
+- **In-App PDF Preview:** Pinch-zoom paginated PDF preview screen (`PdfPreviewScreen`) before printing or sharing.
+- **PIN Lockout Protection:** Exponential cooldown lockout (30s → 5 min) after 5 consecutive failed PIN attempts.
+- **CI Reliability:** GitHub Actions build workflow now uses Google's official Maven Central GCS mirror to prevent HTTP 429 failures.
+
 ### What's New in v1.1.0
 - **Live Camera Edge-Detection Overlay & Stability Auto-Shutter:** Streams throttled YUV/BGRA preview frames to the pure-Dart Canny/quad detector off the UI thread, renders a glowing teal page contour live, and auto-captures once corners stay steady.
 - **Non-Destructive Annotation Layer, Solid Black/White Redaction & Undo/Redo:** Markup editor opens on a clean base layer so old strokes/signatures stay movable and removable; adds dragged opaque redaction rectangles (`Blackout`), full Undo/Redo stacks, and a press-and-hold **Before / After** compare toggle.

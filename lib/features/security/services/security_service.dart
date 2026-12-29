@@ -16,8 +16,36 @@ class SecurityService {
   static const _appLockKey = 'sv_app_lock_enabled';
   static const _biometricKey = 'sv_biometric_enabled';
   static const _vaultSecureKey = 'sv_vault_flag_secure';
+  static const _failedAttemptsKey = 'sv_pin_failed_attempts';
+  static const _lockoutUntilKey = 'sv_pin_lockout_until_ms';
 
   final LocalAuthentication _auth = LocalAuthentication();
+
+  Future<int> remainingLockoutSeconds() async {
+    final prefs = await SharedPreferences.getInstance();
+    final untilMs = prefs.getInt(_lockoutUntilKey) ?? 0;
+    final diff = untilMs - DateTime.now().millisecondsSinceEpoch;
+    return diff > 0 ? (diff / 1000).ceil() : 0;
+  }
+
+  Future<void> recordFailedPinAttempt() async {
+    final prefs = await SharedPreferences.getInstance();
+    final attempts = (prefs.getInt(_failedAttemptsKey) ?? 0) + 1;
+    await prefs.setInt(_failedAttemptsKey, attempts);
+    if (attempts >= 5) {
+      // 30s at 5, 60s at 6, 120s at 7, capped at 300s (5 minutes)
+      final shift = (attempts - 5).clamp(0, 4);
+      final cooldownSec = (30 * (1 << shift)).clamp(30, 300);
+      final untilMs = DateTime.now().millisecondsSinceEpoch + cooldownSec * 1000;
+      await prefs.setInt(_lockoutUntilKey, untilMs);
+    }
+  }
+
+  Future<void> resetFailedPinAttempts() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_failedAttemptsKey);
+    await prefs.remove(_lockoutUntilKey);
+  }
 
   Future<bool> isVaultScreenshotBlockEnabled() async {
     final prefs = await SharedPreferences.getInstance();

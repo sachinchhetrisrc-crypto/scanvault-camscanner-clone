@@ -96,6 +96,12 @@ void main() {
         isFalse,
       );
     });
+
+    test('estimates near-zero skew angle for straight horizontal text lines', () {
+      final decoded = img.decodeImage(_makeSyntheticDocumentPng())!;
+      final angle = CvEngine.estimateSkewAngle(decoded);
+      expect(angle.abs(), lessThanOrEqualTo(1.5));
+    });
   });
 
   group('ImageFilters', () {

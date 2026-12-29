@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../core/models/scan_document.dart';
 import '../../../core/storage/file_storage_service.dart';
 import '../services/pdf_export_service.dart';
+import 'pdf_preview_screen.dart';
 
 class ExportOptionsSheet extends StatefulWidget {
   const ExportOptionsSheet({super.key, required this.document});
@@ -171,6 +172,27 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
               ],
               const SizedBox(height: 16),
               const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const CircleAvatar(child: Icon(Icons.visibility_rounded)),
+                title: const Text('Preview PDF'),
+                subtitle: const Text('Inspect pages, margins & page numbers'),
+                onTap: _busy
+                    ? null
+                    : () {
+                        Navigator.of(context).pop();
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => PdfPreviewScreen(
+                              document: widget.document,
+                              quality: _quality,
+                              targetMaxBytes: _targetMaxBytes,
+                              password: _effectivePassword,
+                            ),
+                          ),
+                        );
+                      },
+              ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: const CircleAvatar(child: Icon(Icons.picture_as_pdf_rounded)),

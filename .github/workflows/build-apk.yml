@@ -24,6 +24,45 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Configure Gradle Maven Central GCS mirror
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.init.gradle
+          def gcsMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+          def rewriteCentral = { RepositoryHandler repos ->
+              repos.withType(MavenArtifactRepository).all { repo ->
+                  def u = repo.url.toString()
+                  if (u.contains('repo.maven.apache.org/maven2') || u.contains('repo1.maven.org/maven2')) {
+                      repo.url = uri(gcsMirror)
+                  }
+              }
+          }
+
+          gradle.beforeSettings { settings ->
+              rewriteCentral(settings.pluginManagement.repositories)
+              rewriteCentral(settings.dependencyResolutionManagement.repositories)
+          }
+
+          gradle.settingsEvaluated { settings ->
+              rewriteCentral(settings.pluginManagement.repositories)
+              rewriteCentral(settings.dependencyResolutionManagement.repositories)
+              if (settings.rootProject.name == 'gradle' && settings.pluginManagement.repositories.isEmpty()) {
+                  settings.pluginManagement.repositories.maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = uri(gcsMirror)
+                  }
+                  settings.pluginManagement.repositories.google()
+                  settings.pluginManagement.repositories.gradlePluginPortal()
+              }
+          }
+
+          gradle.allprojects { proj ->
+              rewriteCentral(proj.buildscript.repositories)
+              rewriteCentral(proj.repositories)
+          }
+          EOF
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:

@@ -8,6 +8,7 @@ enum DocumentFilter {
   original('Original'),
   lighten('Lighten'),
   magicColor('Magic Color'),
+  shadowRemoval('No Shadow'),
   grayscale('Grayscale'),
   blackAndWhite('B&W'),
   ecoHighContrast('Eco');

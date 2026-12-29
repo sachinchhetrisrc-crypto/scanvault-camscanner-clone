@@ -111,6 +111,87 @@ class CvEngine {
     return true;
   }
 
+  /// Classic horizontal projection-profile skew estimator (zero AI).
+  /// Returns the rotation correction in degrees (-12.0 .. +12.0) that maximizes
+  /// row-density variance across dark ink pixels (aligning text lines horizontally).
+  static double estimateSkewAngle(img.Image source) {
+    const maxDim = 220;
+    final scale = math.min(1.0, maxDim / math.max(source.width, source.height));
+    final w = math.max(24, (source.width * scale).round());
+    final h = math.max(24, (source.height * scale).round());
+    final small = scale < 1.0
+        ? img.copyResize(source, width: w, height: h, interpolation: img.Interpolation.average)
+        : source;
+
+    // Collect dark ink points relative to center using mean-offset threshold
+    final lums = List<double>.filled(w * h, 0);
+    double sumLum = 0;
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final px = small.getPixel(x, y);
+        final lum = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+        lums[y * w + x] = lum;
+        sumLum += lum;
+      }
+    }
+    final threshold = (sumLum / (w * h)) * 0.78;
+    final cx = w * 0.5;
+    final cy = h * 0.5;
+    final inkX = <double>[];
+    final inkY = <double>[];
+    for (var y = (h * 0.05).round(); y < (h * 0.95).round(); y++) {
+      for (var x = (w * 0.05).round(); x < (w * 0.95).round(); x++) {
+        if (lums[y * w + x] < threshold) {
+          inkX.add(x - cx);
+          inkY.add(y - cy);
+        }
+      }
+    }
+    if (inkX.length < 40) return 0.0;
+
+    double bestAngle = 0.0;
+    double bestScore = -1.0;
+    final bins = h + 40;
+
+    double scoreAngle(double deg) {
+      final rad = deg * math.pi / 180.0;
+      final s = math.sin(rad);
+      final c = math.cos(rad);
+      final hist = List<int>.filled(bins, 0);
+      final mid = bins * 0.5;
+      for (var i = 0; i < inkX.length; i++) {
+        final ry = (inkX[i] * s + inkY[i] * c + mid).round();
+        if (ry >= 0 && ry < bins) hist[ry]++;
+      }
+      double sumSq = 0;
+      for (var i = 1; i < bins; i++) {
+        final d = (hist[i] - hist[i - 1]).toDouble();
+        sumSq += d * d;
+      }
+      return sumSq;
+    }
+
+    // Coarse search: -12°..+12° in 1° steps
+    for (var deg = -12.0; deg <= 12.0; deg += 1.0) {
+      final sc = scoreAngle(deg);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestAngle = deg;
+      }
+    }
+    // Fine search: ±1.0° in 0.25° steps
+    final coarseBest = bestAngle;
+    for (var d = -1.0; d <= 1.0; d += 0.25) {
+      final deg = (coarseBest + d).clamp(-12.0, 12.0);
+      final sc = scoreAngle(deg);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestAngle = deg;
+      }
+    }
+    return bestAngle;
+  }
+
   static List<Offset>? _detectFromGray(List<double> gray, int w, int h) {
     // 2. 5x5 Gaussian blur to suppress sensor noise and paper grain
     final blurred = _gaussianBlur5x5(gray, w, h);

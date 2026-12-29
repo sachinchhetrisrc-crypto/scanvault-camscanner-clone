@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../services/security_service.dart';
@@ -24,11 +26,43 @@ class _LockScreenState extends State<LockScreen> {
   String _pin = '';
   String _error = '';
   bool _biometricAvailable = false;
+  int _lockoutSec = 0;
+  Timer? _lockoutTimer;
 
   @override
   void initState() {
     super.initState();
+    _syncLockout();
     _checkBiometric();
+  }
+
+  @override
+  void dispose() {
+    _lockoutTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _syncLockout() async {
+    final rem = await SecurityService.instance.remainingLockoutSeconds();
+    if (!mounted) return;
+    setState(() => _lockoutSec = rem);
+    _lockoutTimer?.cancel();
+    if (rem > 0) {
+      _lockoutTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted) {
+          t.cancel();
+          return;
+        }
+        setState(() {
+          _lockoutSec--;
+          if (_lockoutSec <= 0) {
+            _lockoutSec = 0;
+            _error = '';
+            t.cancel();
+          }
+        });
+      });
+    }
   }
 
   Future<void> _checkBiometric() async {
@@ -37,7 +71,7 @@ class _LockScreenState extends State<LockScreen> {
     if (mounted) {
       setState(() => _biometricAvailable = enabled && canUse);
     }
-    if (enabled && canUse) {
+    if (enabled && canUse && _lockoutSec == 0) {
       await _triggerBiometric();
     }
   }
@@ -47,12 +81,13 @@ class _LockScreenState extends State<LockScreen> {
       reason: widget.title,
     );
     if (ok && mounted) {
+      await SecurityService.instance.resetFailedPinAttempts();
       widget.onUnlocked();
     }
   }
 
   Future<void> _onDigit(String digit) async {
-    if (_pin.length >= 6) return;
+    if (_lockoutSec > 0 || _pin.length >= 6) return;
     setState(() {
       _pin += digit;
       _error = '';
@@ -60,36 +95,47 @@ class _LockScreenState extends State<LockScreen> {
     if (_pin.length == 4 || _pin.length == 6) {
       final ok = await SecurityService.instance.verifyPin(_pin);
       if (ok && mounted) {
+        await SecurityService.instance.resetFailedPinAttempts();
         widget.onUnlocked();
       } else if (_pin.length == 6 && mounted) {
-        setState(() {
-          _error = 'Incorrect PIN. Try again.';
-          _pin = '';
-        });
+        await _handleWrongPin();
       }
     }
   }
 
+  Future<void> _handleWrongPin() async {
+    await SecurityService.instance.recordFailedPinAttempt();
+    final rem = await SecurityService.instance.remainingLockoutSeconds();
+    if (!mounted) return;
+    setState(() {
+      _pin = '';
+      _error = rem > 0
+          ? 'Too many attempts. Try again in ${rem}s.'
+          : 'Incorrect PIN. Try again.';
+    });
+    if (rem > 0) await _syncLockout();
+  }
+
   void _onBackspace() {
-    if (_pin.isEmpty) return;
+    if (_pin.isEmpty || _lockoutSec > 0) return;
     setState(() => _pin = _pin.substring(0, _pin.length - 1));
   }
 
   Future<void> _submitPin() async {
+    if (_lockoutSec > 0) return;
     final ok = await SecurityService.instance.verifyPin(_pin);
     if (ok && mounted) {
+      await SecurityService.instance.resetFailedPinAttempts();
       widget.onUnlocked();
     } else if (mounted) {
-      setState(() {
-        _error = 'Incorrect PIN. Try again.';
-        _pin = '';
-      });
+      await _handleWrongPin();
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
+    final lockedOut = _lockoutSec > 0;
     return Scaffold(
       appBar: widget.allowCancel
           ? AppBar(
@@ -108,10 +154,14 @@ class _LockScreenState extends State<LockScreen> {
               Container(
                 padding: const EdgeInsets.all(18),
                 decoration: BoxDecoration(
-                  color: primary.withValues(alpha: 0.14),
+                  color: (lockedOut ? Colors.red : primary).withValues(alpha: 0.14),
                   shape: BoxShape.circle,
                 ),
-                child: Icon(Icons.lock_rounded, size: 40, color: primary),
+                child: Icon(
+                  lockedOut ? Icons.timer_off_rounded : Icons.lock_rounded,
+                  size: 40,
+                  color: lockedOut ? Colors.red : primary,
+                ),
               ),
               const SizedBox(height: 18),
               Text(
@@ -122,9 +172,14 @@ class _LockScreenState extends State<LockScreen> {
               ),
               const SizedBox(height: 6),
               Text(
-                widget.subtitle,
+                lockedOut
+                    ? 'Locked out for ${_lockoutSec}s due to failed attempts'
+                    : widget.subtitle,
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey.shade600, fontSize: 13),
+                style: TextStyle(
+                  color: lockedOut ? Colors.red : Colors.grey.shade600,
+                  fontSize: 13,
+                ),
               ),
               const SizedBox(height: 28),
               Row(
@@ -158,12 +213,12 @@ class _LockScreenState extends State<LockScreen> {
               SizedBox(
                 height: 20,
                 child: Text(
-                  _error,
+                  lockedOut ? 'Wait ${_lockoutSec}s...' : _error,
                   style: const TextStyle(color: Colors.red, fontSize: 13),
                 ),
               ),
               const SizedBox(height: 16),
-              _buildKeypad(),
+              _buildKeypad(lockedOut),
               const Spacer(),
             ],
           ),
@@ -172,7 +227,7 @@ class _LockScreenState extends State<LockScreen> {
     );
   }
 
-  Widget _buildKeypad() {
+  Widget _buildKeypad(bool lockedOut) {
     Widget key(String label, {VoidCallback? onTap, Widget? child}) {
       return SizedBox(
         width: 72,
@@ -182,13 +237,16 @@ class _LockScreenState extends State<LockScreen> {
           shape: const CircleBorder(),
           child: InkWell(
             customBorder: const CircleBorder(),
-            onTap: onTap ?? () => _onDigit(label),
+            onTap: lockedOut ? null : (onTap ?? () => _onDigit(label)),
             child: Center(
-              child: child ??
-                  Text(
-                    label,
-                    style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
-                  ),
+              child: Opacity(
+                opacity: lockedOut ? 0.4 : 1.0,
+                child: child ??
+                    Text(
+                      label,
+                      style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
+                    ),
+              ),
             ),
           ),
         ),

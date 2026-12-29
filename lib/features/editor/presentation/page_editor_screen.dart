@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/database/database_helper.dart';
 import '../../../core/image_processing/annotation_baker.dart';
+import '../../../core/image_processing/image_filters.dart';
 import '../../../core/models/annotation_item.dart';
 import '../../../core/models/scan_document.dart';
 import '../../../core/models/scan_page.dart';
@@ -157,6 +158,36 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
           SnackBar(
             content: Text(
               'Applied "${_page.filter.label}" to all ${freshDoc.pages.length} pages',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _rendering = false);
+    }
+  }
+
+  Future<void> _autoDeskew() async {
+    setState(() => _rendering = true);
+    try {
+      final base = await AnnotationBaker.renderOriginalComparison(
+        _page.copyWith(deskewDegrees: 0.0),
+        maxDimension: 600,
+        jpegQuality: 85,
+      );
+      if (base.bytes.isEmpty) return;
+      final angle = await ImageFilters.estimateSkewAngleInIsolate(base.bytes);
+      _pushUndo();
+      _originalCompareBytes = null;
+      _page = _page.copyWith(deskewDegrees: angle);
+      await _rerender();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              angle.abs() < 0.25
+                  ? 'Page is already straight (0.0°)'
+                  : 'Auto-deskewed by ${angle.toStringAsFixed(2)}°',
             ),
           ),
         );
@@ -508,6 +539,17 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
               _originalCompareBytes = null;
               _rerender();
             },
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: _rendering ? null : _autoDeskew,
+              icon: const Icon(Icons.straighten_rounded, size: 16, color: Colors.tealAccent),
+              label: const Text(
+                'Auto Deskew',
+                style: TextStyle(color: Colors.tealAccent, fontSize: 12),
+              ),
+            ),
           ),
         ],
       ),

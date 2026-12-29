@@ -67,6 +67,16 @@ class ImageFilters {
     });
   }
 
+  /// Estimates text-line skew angle (degrees in -12..+12) off the UI thread.
+  static Future<double> estimateSkewAngleInIsolate(Uint8List bytes) {
+    return Isolate.run(() {
+      final decoded = img.decodeImage(bytes);
+      if (decoded == null) return 0.0;
+      final oriented = img.bakeOrientation(decoded);
+      return CvEngine.estimateSkewAngle(oriented);
+    });
+  }
+
   static ImageProcessResult processSync(ImageProcessRequest req) {
     final decoded = img.decodeImage(req.sourceBytes);
     if (decoded == null) {
@@ -136,6 +146,8 @@ class ImageFilters {
         return _applyLighten(src);
       case DocumentFilter.magicColor:
         return _applyMagicColor(src);
+      case DocumentFilter.shadowRemoval:
+        return _applyShadowRemoval(src);
       case DocumentFilter.grayscale:
         return _applyGrayscale(src);
       case DocumentFilter.blackAndWhite:
@@ -143,6 +155,63 @@ class ImageFilters {
       case DocumentFilter.ecoHighContrast:
         return _applyEcoHighContrast(src);
     }
+  }
+
+  /// Classic illumination-division shadow removal (O(W*H) integral-image box
+  /// blur background estimation): divides each channel by its local paper
+  /// background estimate so harsh phone shadows vanish cleanly.
+  static img.Image _applyShadowRemoval(img.Image src) {
+    final w = src.width;
+    final h = src.height;
+    final rInt = Int64List(w * h);
+    final gInt = Int64List(w * h);
+    final bInt = Int64List(w * h);
+
+    for (var y = 0; y < h; y++) {
+      int rr = 0, gg = 0, bb = 0;
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        final px = src.getPixel(x, y);
+        rr += px.r.toInt();
+        gg += px.g.toInt();
+        bb += px.b.toInt();
+        final idx = row + x;
+        rInt[idx] = y == 0 ? rr : rInt[idx - w] + rr;
+        gInt[idx] = y == 0 ? gg : gInt[idx - w] + gg;
+        bInt[idx] = y == 0 ? bb : bInt[idx - w] + bb;
+      }
+    }
+
+    final rad = math.max(12, (math.min(w, h) / 14).round());
+    final out = img.Image(width: w, height: h);
+    for (var y = 0; y < h; y++) {
+      final y1 = math.max(0, y - rad);
+      final y2 = math.min(h - 1, y + rad);
+      for (var x = 0; x < w; x++) {
+        final x1 = math.max(0, x - rad);
+        final x2 = math.min(w - 1, x + rad);
+        final count = (x2 - x1 + 1) * (y2 - y1 + 1);
+
+        int boxSum(Int64List integral) {
+          var s = integral[y2 * w + x2];
+          if (y1 > 0) s -= integral[(y1 - 1) * w + x2];
+          if (x1 > 0) s -= integral[y2 * w + (x1 - 1)];
+          if (x1 > 0 && y1 > 0) s += integral[(y1 - 1) * w + (x1 - 1)];
+          return s;
+        }
+
+        final bgR = math.max(24.0, boxSum(rInt) / count);
+        final bgG = math.max(24.0, boxSum(gInt) / count);
+        final bgB = math.max(24.0, boxSum(bInt) / count);
+        final px = src.getPixel(x, y);
+
+        final nr = ((px.r / bgR) * 246.0).round().clamp(0, 255);
+        final ng = ((px.g / bgG) * 246.0).round().clamp(0, 255);
+        final nb = ((px.b / bgB) * 246.0).round().clamp(0, 255);
+        out.setPixelRgb(x, y, nr, ng, nb);
+      }
+    }
+    return applySharpness(out, 0.2);
   }
 
   static img.Image _applyLighten(img.Image src) {
