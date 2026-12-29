@@ -4,12 +4,35 @@ import 'dart:ui';
 
 import 'package:image/image.dart' as img;
 
-/// Pure-Dart classic computer vision engine implementing:
-/// - Gaussian smoothing
-/// - Canny edge detection (Sobel + NMS + double-threshold hysteresis)
-/// - Morphological dilation
-/// - Connected-component boundary extraction
-/// - Convex hull + Douglas-Peucker 4-corner quadrilateral approximation
+class DocumentDetectionResult {
+  const DocumentDetectionResult({
+    required this.corners,
+    required this.found,
+    required this.confidence,
+  });
+
+  /// Normalized clockwise corners: [topLeft, topRight, bottomRight, bottomLeft].
+  final List<Offset> corners;
+
+  /// True when a real document boundary was detected (false = fallback inset box).
+  final bool found;
+
+  /// Normalized quality score (0.0..1.0+) for the winning quad candidate.
+  final double confidence;
+}
+
+/// Pure-Dart classic computer vision engine tuned for real-world document scanning:
+/// - Grayscale morphological closing (text erasure) so printed words never break
+///   or dominate edge thresholds
+/// - 4-strategy candidate generation:
+///     1. Text-erased Canny edges + dilation
+///     2. RGB border-color distance segmentation (separates same-brightness paper/wood)
+///     3. Otsu bright-paper segmentation
+///     4. Shadow-resistant illumination-normalized Otsu segmentation
+/// - Greedy minimum-area-loss convex hull reduction to EXACTLY 4 corners
+///   (works cleanly at any rotation angle and perspective tilt)
+/// - Normal-aligned gradient support scoring along all 4 quad edges
+/// - Centroid-angle clockwise corner ordering (bowtie-proof)
 /// - Exact 3x3 projective homography solver & bilinear inverse perspective warp
 class CvEngine {
   CvEngine._();
@@ -28,73 +51,148 @@ class CvEngine {
     Offset(0.0, 1.0),
   ];
 
-  /// Detects the most likely 4-corner document boundary, returning normalized
-  /// clockwise corners: [topLeft, topRight, bottomRight, bottomLeft].
-  static List<Offset> detectDocumentCorners(img.Image source) {
-    const maxDim = 280;
+  /// Detects document boundaries returning both the 4 corners and whether a
+  /// real document quad was confidently found.
+  static DocumentDetectionResult detectDocumentCornersDetailed(img.Image source) {
+    const maxDim = 240;
     final scale = math.min(1.0, maxDim / math.max(source.width, source.height));
     final w = math.max(16, (source.width * scale).round());
     final h = math.max(16, (source.height * scale).round());
     final small = scale < 1.0
-        ? img.copyResize(source, width: w, height: h, interpolation: img.Interpolation.average)
+        ? img.copyResize(
+            source,
+            width: w,
+            height: h,
+            interpolation: img.Interpolation.average,
+          )
         : source;
 
-    // 1. Grayscale conversion
-    final gray = List<double>.filled(w * h, 0);
+    final n = w * h;
+    final gray = List<double>.filled(n, 0);
+    final rArr = List<double>.filled(n, 0);
+    final gArr = List<double>.filled(n, 0);
+    final bArr = List<double>.filled(n, 0);
+
     for (var y = 0; y < h; y++) {
+      final row = y * w;
       for (var x = 0; x < w; x++) {
         final px = small.getPixel(x, y);
-        gray[y * w + x] = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+        final r = px.r.toDouble();
+        final g = px.g.toDouble();
+        final b = px.b.toDouble();
+        rArr[row + x] = r;
+        gArr[row + x] = g;
+        bArr[row + x] = b;
+        gray[row + x] = 0.299 * r + 0.587 * g + 0.114 * b;
       }
     }
 
-    return _detectFromGray(gray, w, h) ?? defaultCorners;
+    final best = _detectMultiStrategy(
+      gray,
+      w,
+      h,
+      rArr: rArr,
+      gArr: gArr,
+      bArr: bArr,
+    );
+    if (best == null) {
+      return const DocumentDetectionResult(
+        corners: defaultCorners,
+        found: false,
+        confidence: 0.0,
+      );
+    }
+    return DocumentDetectionResult(
+      corners: best.quad,
+      found: true,
+      confidence: best.score,
+    );
   }
 
-  /// Fast live-preview document detection directly from a camera Y-plane (or
-  /// single-channel luma buffer). Returns null when no strong document quad is
-  /// present, allowing live overlays and corner-stability auto-shutter to skip
-  /// false positives.
+  /// Detects the most likely 4-corner document boundary, returning normalized
+  /// clockwise corners: [topLeft, topRight, bottomRight, bottomLeft].
+  static List<Offset> detectDocumentCorners(img.Image source) {
+    return detectDocumentCornersDetailed(source).corners;
+  }
+
+  /// Fast live-preview document detection directly from a camera YUV Y-plane
+  /// (Android) or BGRA8888 plane (iOS). Returns null when no strong document
+  /// quad is present.
   static List<Offset>? detectDocumentCornersFromLuma(
-    Uint8List luma,
+    Uint8List buffer,
     int width,
     int height, {
     int rowStride = 0,
     int pixelStride = 1,
     int maxDim = 180,
     int rotateQuarterTurns = 0,
+    bool isBgra = false,
+    bool mirrorHorizontal = false,
   }) {
-    if (width < 16 || height < 16 || luma.isEmpty) return null;
+    if (width < 16 || height < 16 || buffer.isEmpty) return null;
     final stride = rowStride <= 0 ? width * pixelStride : rowStride;
     final scale = math.min(1.0, maxDim / math.max(width, height));
     final sw = math.max(16, (width * scale).round());
     final sh = math.max(16, (height * scale).round());
 
-    final sampled = List<double>.filled(sw * sh, 0);
+    final n = sw * sh;
+    final gray = List<double>.filled(n, 0);
+    List<double>? rArr;
+    List<double>? gArr;
+    List<double>? bArr;
+    if (isBgra && pixelStride >= 3) {
+      rArr = List<double>.filled(n, 0);
+      gArr = List<double>.filled(n, 0);
+      bArr = List<double>.filled(n, 0);
+    }
+
     for (var y = 0; y < sh; y++) {
       final sy = ((y / sh) * height).floor().clamp(0, height - 1);
       final rowOff = sy * stride;
+      final outRow = y * sw;
       for (var x = 0; x < sw; x++) {
         final sx = ((x / sw) * width).floor().clamp(0, width - 1);
         final idx = rowOff + sx * pixelStride;
-        sampled[y * sw + x] = idx < luma.length ? luma[idx].toDouble() : 0.0;
+        if (isBgra && idx + 2 < buffer.length && rArr != null) {
+          final b = buffer[idx].toDouble();
+          final g = buffer[idx + 1].toDouble();
+          final r = buffer[idx + 2].toDouble();
+          rArr[outRow + x] = r;
+          gArr![outRow + x] = g;
+          bArr![outRow + x] = b;
+          gray[outRow + x] = 0.299 * r + 0.587 * g + 0.114 * b;
+        } else {
+          gray[outRow + x] = idx < buffer.length ? buffer[idx].toDouble() : 0.0;
+        }
       }
     }
 
-    final corners = _detectFromGray(sampled, sw, sh);
-    if (corners == null) return null;
+    final best = _detectMultiStrategy(
+      gray,
+      sw,
+      sh,
+      rArr: rArr,
+      gArr: gArr,
+      bArr: bArr,
+    );
+    if (best == null) return null;
 
+    var corners = best.quad;
     final q = ((rotateQuarterTurns % 4) + 4) % 4;
-    if (q == 0) return corners;
-    final rotated = corners.map((c) {
-      return switch (q) {
-        1 => Offset(1.0 - c.dy, c.dx),
-        2 => Offset(1.0 - c.dx, 1.0 - c.dy),
-        3 => Offset(c.dy, 1.0 - c.dx),
-        _ => c,
-      };
-    }).toList();
-    return orderCorners(rotated);
+    if (q != 0) {
+      corners = corners.map((c) {
+        return switch (q) {
+          1 => Offset(1.0 - c.dy, c.dx),
+          2 => Offset(1.0 - c.dx, 1.0 - c.dy),
+          3 => Offset(c.dy, 1.0 - c.dx),
+          _ => c,
+        };
+      }).toList();
+    }
+    if (mirrorHorizontal) {
+      corners = corners.map((c) => Offset(1.0 - c.dx, c.dy)).toList();
+    }
+    return orderCorners(corners);
   }
 
   /// Returns true when every corner in [a] is within [threshold] (normalized
@@ -111,19 +209,38 @@ class CvEngine {
     return true;
   }
 
+  /// Exponential moving average smoothing between previous and newly detected
+  /// corners so live camera edge overlays glide smoothly instead of jittering.
+  static List<Offset> smoothCorners(
+    List<Offset> previous,
+    List<Offset> next, {
+    double alpha = 0.42,
+  }) {
+    if (previous.length != 4 || next.length != 4) return next;
+    final a = alpha.clamp(0.1, 1.0);
+    return List<Offset>.generate(4, (i) {
+      return Offset(
+        previous[i].dx * (1 - a) + next[i].dx * a,
+        previous[i].dy * (1 - a) + next[i].dy * a,
+      );
+    });
+  }
+
   /// Classic horizontal projection-profile skew estimator (zero AI).
-  /// Returns the rotation correction in degrees (-12.0 .. +12.0) that maximizes
-  /// row-density variance across dark ink pixels (aligning text lines horizontally).
   static double estimateSkewAngle(img.Image source) {
     const maxDim = 220;
     final scale = math.min(1.0, maxDim / math.max(source.width, source.height));
     final w = math.max(24, (source.width * scale).round());
     final h = math.max(24, (source.height * scale).round());
     final small = scale < 1.0
-        ? img.copyResize(source, width: w, height: h, interpolation: img.Interpolation.average)
+        ? img.copyResize(
+            source,
+            width: w,
+            height: h,
+            interpolation: img.Interpolation.average,
+          )
         : source;
 
-    // Collect dark ink points relative to center using mean-offset threshold
     final lums = List<double>.filled(w * h, 0);
     double sumLum = 0;
     for (var y = 0; y < h; y++) {
@@ -171,7 +288,6 @@ class CvEngine {
       return sumSq;
     }
 
-    // Coarse search: -12°..+12° in 1° steps
     for (var deg = -12.0; deg <= 12.0; deg += 1.0) {
       final sc = scoreAngle(deg);
       if (sc > bestScore) {
@@ -179,7 +295,6 @@ class CvEngine {
         bestAngle = deg;
       }
     }
-    // Fine search: ±1.0° in 0.25° steps
     final coarseBest = bestAngle;
     for (var d = -1.0; d <= 1.0; d += 0.25) {
       final deg = (coarseBest + d).clamp(-12.0, 12.0);
@@ -192,114 +307,163 @@ class CvEngine {
     return bestAngle;
   }
 
-  /// Exponential moving average smoothing between previous and newly detected
-  /// corners so live camera edge overlays glide smoothly instead of jittering.
-  static List<Offset> smoothCorners(
-    List<Offset> previous,
-    List<Offset> next, {
-    double alpha = 0.42,
-  }) {
-    if (previous.length != 4 || next.length != 4) return next;
-    final a = alpha.clamp(0.1, 1.0);
-    return List<Offset>.generate(4, (i) {
-      return Offset(
-        previous[i].dx * (1 - a) + next[i].dx * a,
-        previous[i].dy * (1 - a) + next[i].dy * a,
-      );
-    });
+  /// Generates an edge-map preview image (for optional debug/scanner visualization).
+  static img.Image computeEdgeMapPreview(img.Image source) {
+    final w = source.width;
+    final h = source.height;
+    final gray = List<double>.filled(w * h, 0);
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final px = source.getPixel(x, y);
+        gray[y * w + x] = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+      }
+    }
+    final closed = _morphCloseGray(gray, w, h, radius: 3);
+    final blurred = _gaussianBlur5x5(closed, w, h);
+    final edges = _cannyEdgeDetect(blurred, w, h);
+    final out = img.Image(width: w, height: h);
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final v = edges[y * w + x] ? 255 : 0;
+        out.setPixelRgb(x, y, v, v, v);
+      }
+    }
+    return out;
   }
 
-  /// Multi-strategy classic CV document detector:
-  /// 1. Canny edge detection + morphological dilation (scores top components)
-  /// 2. Otsu bright-paper segmentation (handles soft shadows & textured desks)
-  /// 3. Border-median contrast segmentation (handles colored/dark cards)
-  ///
-  /// Scores every valid convex quadrilateral candidate by area, corner-angle
-  /// orthogonality, and rectangularity, returning the best normalized quad.
-  static List<Offset>? _detectFromGray(List<double> gray, int w, int h) {
-    final blurred = _gaussianBlur5x5(gray, w, h);
+  static ({List<Offset> quad, double score})? _detectMultiStrategy(
+    List<double> gray,
+    int w,
+    int h, {
+    List<double>? rArr,
+    List<double>? gArr,
+    List<double>? bArr,
+  }) {
+    // 1. Morphological closing erases dark text lines & logos inside white paper
+    //    so only the outer page silhouette drives edge/threshold detectors!
+    final closedGray = _morphCloseGray(gray, w, h, radius: 4);
+    final smooth = _gaussianBlur5x5(closedGray, w, h);
+
+    // Precompute Sobel gradient field on text-erased image for edge-support scoring
+    final grad = _sobelGradients(smooth, w, h);
+    // Also compute smoothed RGB planes & gradient magnitude once if available
+    List<double>? sr;
+    List<double>? sg;
+    List<double>? sb;
+    List<double>? colorGrad;
+    if (rArr != null && gArr != null && bArr != null) {
+      sr = _gaussianBlur5x5(_morphCloseGray(rArr, w, h, radius: 3), w, h);
+      sg = _gaussianBlur5x5(_morphCloseGray(gArr, w, h, radius: 3), w, h);
+      sb = _gaussianBlur5x5(_morphCloseGray(bArr, w, h, radius: 3), w, h);
+      colorGrad = _rgbGradientMag(sr, sg, sb, w, h);
+    }
+
     final candidates = <({List<Offset> quad, double score})>[];
 
-    void addCandidate(List<Offset>? rawQuad, {double bonus = 1.0}) {
-      if (rawQuad == null || rawQuad.length != 4) return;
+    void addFromPoints(List<Offset> pts, {double bonus = 1.0}) {
+      if (pts.length < 4) return;
+      final hull = _convexHull(pts);
+      if (hull.length < 4) return;
+      final quadPx = _simplifyHullToQuad(hull);
+      if (quadPx == null) return;
       final ordered = orderCorners(
-        rawQuad
+        quadPx
             .map(
               (pt) => Offset(
-                (pt.dx / w).clamp(0.0, 1.0),
-                (pt.dy / h).clamp(0.0, 1.0),
+                (pt.dx / (w - 1)).clamp(0.0, 1.0),
+                (pt.dy / (h - 1)).clamp(0.0, 1.0),
               ),
             )
             .toList(),
       );
-      final score = _scoreQuad(ordered) * bonus;
+      final score = _scoreQuad(
+        ordered,
+        w,
+        h,
+        grad.gx,
+        grad.gy,
+        grad.mag,
+        colorGrad: colorGrad,
+      ) * bonus;
       if (score > 0.0) {
         candidates.add((quad: ordered, score: score));
       }
     }
 
-    // Strategy 1: Canny edge detection + 2x dilation to fuse dashed borders
-    final edges = _cannyEdgeDetect(blurred, w, h);
-    final dilated = _dilate3x3(_dilate3x3(edges, w, h), w, h);
-    final edgeComponents = _topEdgeComponents(dilated, w, h, maxCount: 4);
-    for (final comp in edgeComponents) {
-      final hull = _convexHull(comp);
-      if (hull.length >= 4) {
-        addCandidate(_approximateQuad(hull, w, h), bonus: 1.08);
+    // Strategy 1: Text-erased Canny edge detection + morphological closing
+    final edges = _cannyEdgeDetect(smooth, w, h);
+    final closedEdges = _dilate3x3(edges, w, h);
+    for (final comp in _topEdgeComponents(closedEdges, w, h, maxCount: 5)) {
+      addFromPoints(comp, bonus: 1.05);
+    }
+
+    // Strategy 2: RGB border-color distance (nails white paper on wood/beige desk
+    // even when grayscale luminance is almost identical!)
+    if (sr != null && sg != null && sb != null) {
+      final mask = _borderColorDistanceMask(sr, sg, sb, w, h);
+      final clean = _dilate3x3(_erode3x3(mask, w, h), w, h);
+      final colorBoundary = _largestRegionBoundary(clean, w, h);
+      if (colorBoundary.length >= 24) {
+        addFromPoints(colorBoundary, bonus: 1.18);
       }
     }
 
-    // Strategy 2: Otsu threshold bright-paper segmentation
-    final otsuT = _computeOtsuThreshold(blurred);
-    final brightMask = List<bool>.generate(
-      w * h,
-      (i) => blurred[i] >= otsuT,
-    );
-    final brightComp = _largestRegionBoundary(brightMask, w, h);
-    if (brightComp.length >= 40) {
-      final hull = _convexHull(brightComp);
-      if (hull.length >= 4) {
-        addCandidate(_approximateQuad(hull, w, h), bonus: 1.12);
-      }
+    // Strategy 3: Otsu bright-paper segmentation on text-erased grayscale
+    final otsuT = _computeOtsuThreshold(smooth);
+    final brightMask = List<bool>.generate(w * h, (i) => smooth[i] >= otsuT);
+    final brightClean = _dilate3x3(_erode3x3(brightMask, w, h), w, h);
+    final brightBoundary = _largestRegionBoundary(brightClean, w, h);
+    if (brightBoundary.length >= 24) {
+      addFromPoints(brightBoundary, bonus: 1.12);
     }
 
-    // Strategy 3: Border-median contrast segmentation (dark/colored doc on light desk or vice versa)
-    final borderSamples = <double>[];
-    for (var x = 0; x < w; x += 2) {
-      borderSamples.add(blurred[x]);
-      borderSamples.add(blurred[(h - 1) * w + x]);
+    // Strategy 4: Shadow-resistant illumination-normalized Otsu
+    final normGray = _normalizeIllumination(smooth, w, h);
+    final normOtsu = _computeOtsuThreshold(normGray);
+    final normMask = List<bool>.generate(w * h, (i) => normGray[i] >= normOtsu);
+    final normClean = _dilate3x3(_erode3x3(normMask, w, h), w, h);
+    final normBoundary = _largestRegionBoundary(normClean, w, h);
+    if (normBoundary.length >= 24) {
+      addFromPoints(normBoundary, bonus: 1.10);
     }
-    for (var y = 0; y < h; y += 2) {
-      borderSamples.add(blurred[y * w]);
-      borderSamples.add(blurred[y * w + (w - 1)]);
-    }
-    borderSamples.sort();
-    final borderMed = borderSamples[borderSamples.length ~/ 2];
-    final contrastMask = List<bool>.generate(
+
+    // Strategy 5: Border-median grayscale contrast mask (catches dark cards on light desk)
+    final borderMed = _borderMedian(smooth, w, h);
+    final borderDiff = List<double>.generate(
       w * h,
-      (i) => (blurred[i] - borderMed).abs() > 28.0,
+      (i) => (smooth[i] - borderMed).abs(),
     );
-    final contrastComp = _largestRegionBoundary(contrastMask, w, h);
-    if (contrastComp.length >= 40) {
-      final hull = _convexHull(contrastComp);
-      if (hull.length >= 4) {
-        addCandidate(_approximateQuad(hull, w, h), bonus: 1.05);
-      }
+    final diffT = math.max(18.0, _computeOtsuThreshold(borderDiff));
+    final diffMask = List<bool>.generate(w * h, (i) => borderDiff[i] >= diffT);
+    final diffClean = _dilate3x3(_erode3x3(diffMask, w, h), w, h);
+    final diffBoundary = _largestRegionBoundary(diffClean, w, h);
+    if (diffBoundary.length >= 24) {
+      addFromPoints(diffBoundary, bonus: 1.08);
     }
 
     if (candidates.isEmpty) return null;
     candidates.sort((a, b) => b.score.compareTo(a.score));
-    return candidates.first.quad;
+    return candidates.first;
   }
 
-  static double _scoreQuad(List<Offset> quad) {
+  /// Scores a candidate quadrilateral by geometry AND real image gradient
+  /// support along all 4 sides.
+  static double _scoreQuad(
+    List<Offset> quad,
+    int w,
+    int h,
+    List<double> gx,
+    List<double> gy,
+    List<double> mag, {
+    List<double>? colorGrad,
+  }) {
     if (quad.length != 4) return 0.0;
     final area = _polygonArea(quad);
-    if (area < 0.12 || area > 0.96) return 0.0;
+    if (area < 0.08 || area > 0.985) return 0.0;
 
-    // Verify convexity (all cross products share sign) and sensible corner angles
+    // Convexity + perspective-friendly angle check (38°..142°)
     double? sign;
-    double anglePenalty = 1.0;
+    double angleScore = 1.0;
     for (var i = 0; i < 4; i++) {
       final prev = quad[(i + 3) % 4];
       final curr = quad[i];
@@ -308,38 +472,361 @@ class CvEngine {
       final v2 = next - curr;
       final len1 = v1.distance;
       final len2 = v2.distance;
-      if (len1 < 0.12 || len2 < 0.12) return 0.0;
+      if (len1 < 0.09 || len2 < 0.09) return 0.0;
 
       final cross = v1.dx * v2.dy - v1.dy * v2.dx;
       if (cross.abs() < 1e-5) return 0.0;
       if (sign == null) {
         sign = cross.sign;
       } else if (cross.sign != sign) {
-        return 0.0; // Non-convex
+        return 0.0;
       }
 
       final cosAngle = ((v1.dx * v2.dx + v1.dy * v2.dy) / (len1 * len2))
           .clamp(-1.0, 1.0);
       final deg = math.acos(cosAngle) * 180.0 / math.pi;
-      if (deg < 48.0 || deg > 132.0) return 0.0;
-      // Favor near-90° corners softly (perspective-friendly)
-      final dev = (deg - 90.0).abs();
-      anglePenalty *= (1.0 - dev / 180.0);
+      if (deg < 38.0 || deg > 142.0) return 0.0;
+      angleScore *= (1.0 - (deg - 90.0).abs() / 190.0);
     }
 
-    // Bounding-box rectangularity check
-    double minX = 1, maxX = 0, minY = 1, maxY = 0;
-    for (final p in quad) {
-      if (p.dx < minX) minX = p.dx;
-      if (p.dx > maxX) maxX = p.dx;
-      if (p.dy < minY) minY = p.dy;
-      if (p.dy > maxY) maxY = p.dy;
-    }
-    final boxArea = math.max(1e-4, (maxX - minX) * (maxY - minY));
-    final rectangularity = (area / boxArea).clamp(0.0, 1.0);
-    if (rectangularity < 0.48) return 0.0;
+    // Check real image edge gradient support along all 4 sides
+    double totalEdgeSupport = 0.0;
+    int strongSides = 0;
+    const samplesPerSide = 14;
+    for (var s = 0; s < 4; s++) {
+      final p0 = Offset(quad[s].dx * (w - 1), quad[s].dy * (h - 1));
+      final p1 = Offset(
+        quad[(s + 1) % 4].dx * (w - 1),
+        quad[(s + 1) % 4].dy * (h - 1),
+      );
+      final dir = p1 - p0;
+      final len = dir.distance;
+      if (len < 4) return 0.0;
+      final nx = -dir.dy / len;
+      final ny = dir.dx / len;
 
-    return area * rectangularity * (0.4 + 0.6 * anglePenalty);
+      int hits = 0;
+      double sideSum = 0;
+      for (var k = 1; k < samplesPerSide; k++) {
+        final t = k / samplesPerSide;
+        final cx = p0.dx + dir.dx * t;
+        final cy = p0.dy + dir.dy * t;
+
+        // Check a small +/- 2px band along the edge normal for robustness
+        double bestG = 0.0;
+        for (var off = -2; off <= 2; off++) {
+          final sx = (cx + nx * off).round().clamp(1, w - 2);
+          final sy = (cy + ny * off).round().clamp(1, h - 2);
+          final idx = sy * w + sx;
+          // Project gradient onto edge normal so edges running along the side score highest
+          final aligned = (gx[idx] * nx + gy[idx] * ny).abs();
+          final gVal = colorGrad != null
+              ? math.max(aligned, colorGrad[idx] * 0.75)
+              : math.max(aligned, mag[idx] * 0.5);
+          if (gVal > bestG) bestG = gVal;
+        }
+        sideSum += math.min(120.0, bestG);
+        if (bestG > 14.0) hits++;
+      }
+
+      final sideSupport = sideSum / ((samplesPerSide - 1) * 120.0);
+      totalEdgeSupport += sideSupport;
+      if (hits >= (samplesPerSide * 0.35).floor()) {
+        strongSides++;
+      }
+    }
+
+    // Require at least 3 of 4 sides to sit on genuine image edges
+    if (strongSides < 3) return 0.0;
+
+    final avgEdgeSupport = (totalEdgeSupport / 4.0).clamp(0.05, 1.0);
+    // Combined score balances paper size, edge alignment, and angle sanity
+    return math.pow(area, 0.55) * (0.35 + 0.65 * avgEdgeSupport) * (0.45 + 0.55 * angleScore);
+  }
+
+  /// Centroid-angle clockwise corner ordering (bowtie-proof for any tilt):
+  /// sorts vertices clockwise around centroid, then rotates so index 0 is the
+  /// corner closest to (0, 0) [topLeft, topRight, bottomRight, bottomLeft].
+  static List<Offset> orderCorners(List<Offset> pts) {
+    if (pts.length != 4) return defaultCorners;
+    final cx = (pts[0].dx + pts[1].dx + pts[2].dx + pts[3].dx) / 4.0;
+    final cy = (pts[0].dy + pts[1].dy + pts[2].dy + pts[3].dy) / 4.0;
+
+    final sorted = List<Offset>.from(pts)
+      ..sort((a, b) {
+        final angA = math.atan2(a.dy - cy, a.dx - cx);
+        final angB = math.atan2(b.dy - cy, b.dx - cx);
+        return angA.compareTo(angB);
+      });
+
+    // Find vertex closest to top-left corner (0, 0)
+    var tlIdx = 0;
+    var bestSum = sorted[0].dx + sorted[0].dy;
+    for (var i = 1; i < 4; i++) {
+      final s = sorted[i].dx + sorted[i].dy;
+      if (s < bestSum) {
+        bestSum = s;
+        tlIdx = i;
+      }
+    }
+
+    return List<Offset>.generate(4, (i) => sorted[(tlIdx + i) % 4]);
+  }
+
+  /// Greedy minimum-area-loss convex hull simplification (Visvalingam-Whyatt).
+  /// Guaranteed to produce EXACTLY 4 vertices regardless of rotation angle or
+  /// small rounded/noisy edge bumps.
+  static List<Offset>? _simplifyHullToQuad(List<Offset> hull) {
+    if (hull.length < 4) return null;
+    if (hull.length == 4) return hull;
+
+    final pts = List<Offset>.from(hull);
+    while (pts.length > 4) {
+      var minIdx = 0;
+      var minArea = double.infinity;
+      final n = pts.length;
+      for (var i = 0; i < n; i++) {
+        final prev = pts[(i + n - 1) % n];
+        final curr = pts[i];
+        final next = pts[(i + 1) % n];
+        // Area of triangle (prev, curr, next) removed if we drop curr
+        final triArea = ((curr.dx - prev.dx) * (next.dy - prev.dy) -
+                (curr.dy - prev.dy) * (next.dx - prev.dx))
+            .abs() *
+            0.5;
+        if (triArea < minArea) {
+          minArea = triArea;
+          minIdx = i;
+        }
+      }
+      pts.removeAt(minIdx);
+    }
+    return pts;
+  }
+
+  /// Separable grayscale morphological closing (dilation followed by erosion).
+  /// Erases dark ink/text lines inside white paper while preserving outer edges.
+  static List<double> _morphCloseGray(
+    List<double> src,
+    int w,
+    int h, {
+    int radius = 3,
+  }) {
+    final dilH = List<double>.filled(w * h, 0);
+    final dil = List<double>.filled(w * h, 0);
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        var m = 0.0;
+        final x0 = math.max(0, x - radius);
+        final x1 = math.min(w - 1, x + radius);
+        for (var xx = x0; xx <= x1; xx++) {
+          final v = src[row + xx];
+          if (v > m) m = v;
+        }
+        dilH[row + x] = m;
+      }
+    }
+    for (var y = 0; y < h; y++) {
+      final y0 = math.max(0, y - radius);
+      final y1 = math.min(h - 1, y + radius);
+      for (var x = 0; x < w; x++) {
+        var m = 0.0;
+        for (var yy = y0; yy <= y1; yy++) {
+          final v = dilH[yy * w + x];
+          if (v > m) m = v;
+        }
+        dil[y * w + x] = m;
+      }
+    }
+
+    final eroH = List<double>.filled(w * h, 0);
+    final ero = List<double>.filled(w * h, 0);
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        var m = 255.0;
+        final x0 = math.max(0, x - radius);
+        final x1 = math.min(w - 1, x + radius);
+        for (var xx = x0; xx <= x1; xx++) {
+          final v = dil[row + xx];
+          if (v < m) m = v;
+        }
+        eroH[row + x] = m;
+      }
+    }
+    for (var y = 0; y < h; y++) {
+      final y0 = math.max(0, y - radius);
+      final y1 = math.min(h - 1, y + radius);
+      for (var x = 0; x < w; x++) {
+        var m = 255.0;
+        for (var yy = y0; yy <= y1; yy++) {
+          final v = eroH[yy * w + x];
+          if (v < m) m = v;
+        }
+        ero[y * w + x] = m;
+      }
+    }
+    return ero;
+  }
+
+  /// Normalizes uneven shadows by dividing each pixel by a wide box-blur
+  /// illumination estimate.
+  static List<double> _normalizeIllumination(List<double> src, int w, int h) {
+    final integral = Float64List(w * h);
+    for (var y = 0; y < h; y++) {
+      double rowSum = 0;
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        rowSum += src[row + x];
+        integral[row + x] = y == 0 ? rowSum : integral[row + x - w] + rowSum;
+      }
+    }
+    final rad = math.max(16, (math.min(w, h) / 6).round());
+    final out = List<double>.filled(w * h, 0);
+    for (var y = 0; y < h; y++) {
+      final y1 = math.max(0, y - rad);
+      final y2 = math.min(h - 1, y + rad);
+      for (var x = 0; x < w; x++) {
+        final x1 = math.max(0, x - rad);
+        final x2 = math.min(w - 1, x + rad);
+        final count = (x2 - x1 + 1) * (y2 - y1 + 1);
+        var sum = integral[y2 * w + x2];
+        if (y1 > 0) sum -= integral[(y1 - 1) * w + x2];
+        if (x1 > 0) sum -= integral[y2 * w + (x1 - 1)];
+        if (x1 > 0 && y1 > 0) sum += integral[(y1 - 1) * w + (x1 - 1)];
+        final bg = math.max(24.0, sum / count);
+        out[y * w + x] = ((src[y * w + x] / bg) * 200.0).clamp(0.0, 255.0);
+      }
+    }
+    return out;
+  }
+
+  /// Foreground mask using Euclidean RGB distance from the outer desk border.
+  static List<bool> _borderColorDistanceMask(
+    List<double> rArr,
+    List<double> gArr,
+    List<double> bArr,
+    int w,
+    int h,
+  ) {
+    final rs = <double>[];
+    final gs = <double>[];
+    final bs = <double>[];
+    for (var x = 0; x < w; x += 2) {
+      rs.add(rArr[x]);
+      gs.add(gArr[x]);
+      bs.add(bArr[x]);
+      final bi = (h - 1) * w + x;
+      rs.add(rArr[bi]);
+      gs.add(gArr[bi]);
+      bs.add(bArr[bi]);
+    }
+    for (var y = 0; y < h; y += 2) {
+      final li = y * w;
+      rs.add(rArr[li]);
+      gs.add(gArr[li]);
+      bs.add(bArr[li]);
+      final ri = y * w + (w - 1);
+      rs.add(rArr[ri]);
+      gs.add(gArr[ri]);
+      bs.add(bArr[ri]);
+    }
+    rs.sort();
+    gs.sort();
+    bs.sort();
+    final medR = rs[rs.length ~/ 2];
+    final medG = gs[gs.length ~/ 2];
+    final medB = bs[bs.length ~/ 2];
+
+    final dist = List<double>.filled(w * h, 0);
+    final borderDists = <double>[];
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        final dr = rArr[row + x] - medR;
+        final dg = gArr[row + x] - medG;
+        final db = bArr[row + x] - medB;
+        final d = math.sqrt(dr * dr + dg * dg + db * db);
+        dist[row + x] = d;
+        if (x < 3 || x >= w - 3 || y < 3 || y >= h - 3) {
+          borderDists.add(d);
+        }
+      }
+    }
+    borderDists.sort();
+    final noise = borderDists[(borderDists.length * 0.7).floor().clamp(0, borderDists.length - 1)];
+    final t = math.max(24.0, math.min(68.0, noise * 2.4 + 12.0));
+    return List<bool>.generate(w * h, (i) => dist[i] >= t);
+  }
+
+  static double _borderMedian(List<double> gray, int w, int h) {
+    final samples = <double>[];
+    for (var x = 0; x < w; x += 2) {
+      samples.add(gray[x]);
+      samples.add(gray[(h - 1) * w + x]);
+    }
+    for (var y = 0; y < h; y += 2) {
+      samples.add(gray[y * w]);
+      samples.add(gray[y * w + (w - 1)]);
+    }
+    samples.sort();
+    return samples[samples.length ~/ 2];
+  }
+
+  static ({List<double> gx, List<double> gy, List<double> mag}) _sobelGradients(
+    List<double> gray,
+    int w,
+    int h,
+  ) {
+    final gx = List<double>.filled(w * h, 0);
+    final gy = List<double>.filled(w * h, 0);
+    final mag = List<double>.filled(w * h, 0);
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        final tl = gray[(y - 1) * w + (x - 1)];
+        final tc = gray[(y - 1) * w + x];
+        final tr = gray[(y - 1) * w + (x + 1)];
+        final ml = gray[y * w + (x - 1)];
+        final mr = gray[y * w + (x + 1)];
+        final bl = gray[(y + 1) * w + (x - 1)];
+        final bc = gray[(y + 1) * w + x];
+        final br = gray[(y + 1) * w + (x + 1)];
+        final dx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+        final dy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+        final idx = y * w + x;
+        gx[idx] = dx;
+        gy[idx] = dy;
+        mag[idx] = math.sqrt(dx * dx + dy * dy);
+      }
+    }
+    return (gx: gx, gy: gy, mag: mag);
+  }
+
+  static List<double> _rgbGradientMag(
+    List<double> rArr,
+    List<double> gArr,
+    List<double> bArr,
+    int w,
+    int h,
+  ) {
+    final out = List<double>.filled(w * h, 0);
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        final idx = y * w + x;
+        final drx = rArr[idx + 1] - rArr[idx - 1];
+        final dry = rArr[idx + w] - rArr[idx - w];
+        final dgx = gArr[idx + 1] - gArr[idx - 1];
+        final dgy = gArr[idx + w] - gArr[idx - w];
+        final dbx = bArr[idx + 1] - bArr[idx - 1];
+        final dby = bArr[idx + w] - bArr[idx - w];
+        final mR = math.sqrt(drx * drx + dry * dry);
+        final mG = math.sqrt(dgx * dgx + dgy * dgy);
+        final mB = math.sqrt(dbx * dbx + dby * dby);
+        out[idx] = math.max(mR, math.max(mG, mB)) * 2.0;
+      }
+    }
+    return out;
   }
 
   static double _computeOtsuThreshold(List<double> gray) {
@@ -379,13 +866,13 @@ class CvEngine {
     List<bool> edges,
     int w,
     int h, {
-    int maxCount = 4,
+    int maxCount = 5,
   }) {
     final visited = List<bool>.filled(w * h, false);
     final scored = <({List<Offset> pts, double score})>[];
 
-    for (var y = 2; y < h - 2; y++) {
-      for (var x = 2; x < w - 2; x++) {
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
         final start = y * w + x;
         if (!edges[start] || visited[start]) continue;
         final queue = <int>[start];
@@ -418,7 +905,7 @@ class CvEngine {
         }
 
         final boxArea = ((maxX - minX) * (maxY - minY)).toDouble();
-        if (pts.length >= 45 && boxArea > w * h * 0.1) {
+        if (pts.length >= 40 && boxArea > w * h * 0.08) {
           scored.add((pts: pts, score: boxArea));
         }
       }
@@ -428,8 +915,6 @@ class CvEngine {
     return scored.take(maxCount).map((e) => e.pts).toList();
   }
 
-  /// Finds the largest connected foreground region (avoiding frames touching
-  /// all 4 image edges) and returns its boundary pixels for convex hull fitting.
   static List<Offset> _largestRegionBoundary(List<bool> mask, int w, int h) {
     final visited = List<bool>.filled(w * h, false);
     List<Offset> bestBoundary = const [];
@@ -444,7 +929,6 @@ class CvEngine {
         visited[start] = true;
         final boundary = <Offset>[];
         var area = 0;
-        var touchesEdges = 0;
         bool touchTop = false, touchBot = false, touchLeft = false, touchRight = false;
 
         while (queue.isNotEmpty) {
@@ -482,60 +966,21 @@ class CvEngine {
           }
         }
 
-        if (touchTop) touchesEdges++;
-        if (touchBot) touchesEdges++;
-        if (touchLeft) touchesEdges++;
-        if (touchRight) touchesEdges++;
+        final touches = (touchTop ? 1 : 0) +
+            (touchBot ? 1 : 0) +
+            (touchLeft ? 1 : 0) +
+            (touchRight ? 1 : 0);
 
         if (area > bestArea &&
-            area >= (w * h * 0.12) &&
-            area <= (w * h * 0.94) &&
-            touchesEdges < 4) {
+            area >= (w * h * 0.08) &&
+            area <= (w * h * 0.96) &&
+            touches < 4) {
           bestArea = area;
           bestBoundary = boundary;
         }
       }
     }
     return bestBoundary;
-  }
-
-  /// Generates an edge-map preview image (for optional debug/scanner visualization).
-  static img.Image computeEdgeMapPreview(img.Image source) {
-    final w = source.width;
-    final h = source.height;
-    final gray = List<double>.filled(w * h, 0);
-    for (var y = 0; y < h; y++) {
-      for (var x = 0; x < w; x++) {
-        final px = source.getPixel(x, y);
-        gray[y * w + x] = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
-      }
-    }
-    final blurred = _gaussianBlur5x5(gray, w, h);
-    final edges = _cannyEdgeDetect(blurred, w, h);
-    final out = img.Image(width: w, height: h);
-    for (var y = 0; y < h; y++) {
-      for (var x = 0; x < w; x++) {
-        final v = edges[y * w + x] ? 255 : 0;
-        out.setPixelRgb(x, y, v, v, v);
-      }
-    }
-    return out;
-  }
-
-  /// Orders 4 arbitrary points clockwise: [TL, TR, BR, BL].
-  static List<Offset> orderCorners(List<Offset> pts) {
-    if (pts.length != 4) return defaultCorners;
-    final sorted = List<Offset>.from(pts);
-    // TL has smallest x+y, BR has largest x+y
-    sorted.sort((a, b) => (a.dx + a.dy).compareTo(b.dx + b.dy));
-    final tl = sorted.first;
-    final br = sorted.last;
-    final remaining = [sorted[1], sorted[2]];
-    // TR has larger x-y than BL
-    remaining.sort((a, b) => (a.dy - a.dx).compareTo(b.dy - b.dx));
-    final tr = remaining.first;
-    final bl = remaining.last;
-    return [tl, tr, br, bl];
   }
 
   /// Applies exact perspective warp transform to flatten the 4-corner region
@@ -549,7 +994,6 @@ class CvEngine {
     final sw = source.width.toDouble();
     final sh = source.height.toDouble();
 
-    // Fast path when corners are practically the full frame
     final isFull = (ordered[0].dx < 0.005 &&
         ordered[0].dy < 0.005 &&
         ordered[1].dx > 0.995 &&
@@ -561,7 +1005,12 @@ class CvEngine {
     if (isFull) return img.Image.from(source);
 
     final srcPts = ordered
-        .map((c) => Offset(c.dx.clamp(0.0, 1.0) * (sw - 1), c.dy.clamp(0.0, 1.0) * (sh - 1)))
+        .map(
+          (c) => Offset(
+            c.dx.clamp(0.0, 1.0) * (sw - 1),
+            c.dy.clamp(0.0, 1.0) * (sh - 1),
+          ),
+        )
         .toList();
 
     final topW = (srcPts[1] - srcPts[0]).distance;
@@ -579,7 +1028,6 @@ class CvEngine {
       Offset(0, outH - 1.0),
     ];
 
-    // Inverse homography: maps destination pixel (x, y) -> source pixel (u, v)
     final hInv = _computeHomography(dstPts, srcPts);
     if (hInv == null) return img.Image.from(source);
 
@@ -614,9 +1062,15 @@ class CvEngine {
         final w01 = (1 - dx) * dy;
         final w11 = dx * dy;
 
-        final r = (p00.r * w00 + p10.r * w10 + p01.r * w01 + p11.r * w11).round().clamp(0, 255);
-        final g = (p00.g * w00 + p10.g * w10 + p01.g * w01 + p11.g * w11).round().clamp(0, 255);
-        final b = (p00.b * w00 + p10.b * w10 + p01.b * w01 + p11.b * w11).round().clamp(0, 255);
+        final r = (p00.r * w00 + p10.r * w10 + p01.r * w01 + p11.r * w11)
+            .round()
+            .clamp(0, 255);
+        final g = (p00.g * w00 + p10.g * w10 + p01.g * w01 + p11.g * w11)
+            .round()
+            .clamp(0, 255);
+        final b = (p00.b * w00 + p10.b * w10 + p01.b * w01 + p11.b * w11)
+            .round()
+            .clamp(0, 255);
 
         out.setPixelRgb(x, y, r, g, b);
       }
@@ -625,8 +1079,6 @@ class CvEngine {
     return out;
   }
 
-  /// Solves the 3x3 projective homography matrix H such that H * src[i] ~ dst[i].
-  /// Returns row-major 9-element list with H[8] = 1.0, or null if singular.
   static List<double>? _computeHomography(List<Offset> src, List<Offset> dst) {
     final a = List.generate(8, (_) => List<double>.filled(9, 0));
     for (var i = 0; i < 4; i++) {
@@ -652,7 +1104,6 @@ class CvEngine {
       a[r2][8] = dy;
     }
 
-    // Gaussian elimination with partial pivoting
     for (var col = 0; col < 8; col++) {
       var pivot = col;
       var maxVal = a[col][col].abs();
@@ -694,7 +1145,6 @@ class CvEngine {
     final tmp = List<double>.filled(w * h, 0);
     final dst = List<double>.filled(w * h, 0);
 
-    // Horizontal pass
     for (var y = 0; y < h; y++) {
       final row = y * w;
       for (var x = 0; x < w; x++) {
@@ -707,7 +1157,6 @@ class CvEngine {
       }
     }
 
-    // Vertical pass
     for (var y = 0; y < h; y++) {
       for (var x = 0; x < w; x++) {
         double sum = 0;
@@ -722,30 +1171,14 @@ class CvEngine {
   }
 
   static List<bool> _cannyEdgeDetect(List<double> gray, int w, int h) {
-    final mag = List<double>.filled(w * h, 0);
-    final dir = List<int>.filled(w * h, 0);
-    double maxMag = 0;
+    final g = _sobelGradients(gray, w, h);
+    final mag = g.mag;
 
-    // Sobel gradients
+    final dir = List<int>.filled(w * h, 0);
     for (var y = 1; y < h - 1; y++) {
       for (var x = 1; x < w - 1; x++) {
-        final tl = gray[(y - 1) * w + (x - 1)];
-        final tc = gray[(y - 1) * w + x];
-        final tr = gray[(y - 1) * w + (x + 1)];
-        final ml = gray[y * w + (x - 1)];
-        final mr = gray[y * w + (x + 1)];
-        final bl = gray[(y + 1) * w + (x - 1)];
-        final bc = gray[(y + 1) * w + x];
-        final br = gray[(y + 1) * w + (x + 1)];
-
-        final gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-        final gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-        final m = math.sqrt(gx * gx + gy * gy);
         final idx = y * w + x;
-        mag[idx] = m;
-        if (m > maxMag) maxMag = m;
-
-        var angle = math.atan2(gy, gx) * 180 / math.pi;
+        var angle = math.atan2(g.gy[idx], g.gx[idx]) * 180 / math.pi;
         if (angle < 0) angle += 180;
         if (angle < 22.5 || angle >= 157.5) {
           dir[idx] = 0;
@@ -759,7 +1192,6 @@ class CvEngine {
       }
     }
 
-    // Non-maximum suppression
     final nms = List<double>.filled(w * h, 0);
     final nonZero = <double>[];
     for (var y = 1; y < h - 1; y++) {
@@ -785,19 +1217,19 @@ class CvEngine {
         }
         if (m >= n1 && m >= n2) {
           nms[idx] = m;
-          if (m > 12) nonZero.add(m);
+          if (m > 8) nonZero.add(m);
         }
       }
     }
 
-    if (nonZero.isEmpty || maxMag < 1e-3) return List<bool>.filled(w * h, false);
+    if (nonZero.isEmpty) return List<bool>.filled(w * h, false);
     nonZero.sort();
-    final median = nonZero[(nonZero.length * 0.72).floor().clamp(0, nonZero.length - 1)];
-    final high = math.max(30.0, median);
-    final low = high * 0.42;
+    // Use 58th percentile on text-erased image so soft paper edges stay strong
+    final pct = nonZero[(nonZero.length * 0.58).floor().clamp(0, nonZero.length - 1)];
+    final high = math.max(22.0, math.min(90.0, pct));
+    final low = high * 0.40;
 
-    // Hysteresis edge tracking
-    final state = List<int>.filled(w * h, 0); // 0=none, 1=weak, 2=strong
+    final state = List<int>.filled(w * h, 0);
     final stack = <int>[];
     for (var i = 0; i < nms.length; i++) {
       if (nms[i] >= high) {
@@ -845,7 +1277,25 @@ class CvEngine {
     return out;
   }
 
-  /// Andrew's monotone chain convex hull.
+  static List<bool> _erode3x3(List<bool> src, int w, int h) {
+    final out = List<bool>.filled(w * h, false);
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        var allTrue = true;
+        for (var dy = -1; dy <= 1 && allTrue; dy++) {
+          for (var dx = -1; dx <= 1; dx++) {
+            if (!src[(y + dy) * w + (x + dx)]) {
+              allTrue = false;
+              break;
+            }
+          }
+        }
+        out[y * w + x] = allTrue;
+      }
+    }
+    return out;
+  }
+
   static List<Offset> _convexHull(List<Offset> points) {
     if (points.length <= 3) return List<Offset>.from(points);
     final pts = List<Offset>.from(points)
@@ -873,90 +1323,6 @@ class CvEngine {
     lower.removeLast();
     upper.removeLast();
     return [...lower, ...upper];
-  }
-
-  /// Attempts to reduce convex hull to a 4-corner quadrilateral via
-  /// iterative epsilon tuning, falling back to extremal quadrant points.
-  static List<Offset>? _approximateQuad(List<Offset> hull, int w, int h) {
-    if (hull.length == 4) return hull;
-
-    // Extremal corner fallback inside the convex hull (TL, TR, BR, BL)
-    Offset tl = hull.first, tr = hull.first, br = hull.first, bl = hull.first;
-    for (final p in hull) {
-      if (p.dx + p.dy < tl.dx + tl.dy) tl = p;
-      if (p.dx + p.dy > br.dx + br.dy) br = p;
-      if (p.dx - p.dy > tr.dx - tr.dy) tr = p;
-      if (p.dx - p.dy < bl.dx - bl.dy) bl = p;
-    }
-
-    final perimeter = _polygonPerimeter(hull);
-    for (var frac = 0.02; frac <= 0.14; frac += 0.015) {
-      final approx = _douglasPeuckerClosed(hull, perimeter * frac);
-      if (approx.length == 4) {
-        return approx;
-      }
-    }
-
-    final extremal = [tl, tr, br, bl];
-    if (_polygonArea(extremal) < (w * h * 0.1)) return null;
-    return extremal;
-  }
-
-  static List<Offset> _douglasPeuckerClosed(List<Offset> pts, double eps) {
-    if (pts.length <= 4) return pts;
-    // Split closed polygon at the two farthest points from index 0
-    var maxDist = 0.0;
-    var splitIdx = 1;
-    for (var i = 1; i < pts.length; i++) {
-      final d = (pts[i] - pts[0]).distance;
-      if (d > maxDist) {
-        maxDist = d;
-        splitIdx = i;
-      }
-    }
-    final firstHalf = _dpOpen(pts.sublist(0, splitIdx + 1), eps);
-    final secondHalf = _dpOpen([...pts.sublist(splitIdx), pts.first], eps);
-    return [
-      ...firstHalf.sublist(0, firstHalf.length - 1),
-      ...secondHalf.sublist(0, secondHalf.length - 1),
-    ];
-  }
-
-  static List<Offset> _dpOpen(List<Offset> pts, double eps) {
-    if (pts.length <= 2) return pts;
-    var maxD = 0.0;
-    var index = 0;
-    final start = pts.first;
-    final end = pts.last;
-    for (var i = 1; i < pts.length - 1; i++) {
-      final d = _perpDistance(pts[i], start, end);
-      if (d > maxD) {
-        maxD = d;
-        index = i;
-      }
-    }
-    if (maxD > eps) {
-      final left = _dpOpen(pts.sublist(0, index + 1), eps);
-      final right = _dpOpen(pts.sublist(index), eps);
-      return [...left.sublist(0, left.length - 1), ...right];
-    }
-    return [start, end];
-  }
-
-  static double _perpDistance(Offset p, Offset a, Offset b) {
-    final dx = b.dx - a.dx;
-    final dy = b.dy - a.dy;
-    final len = math.sqrt(dx * dx + dy * dy);
-    if (len < 1e-6) return (p - a).distance;
-    return ((dy * p.dx - dx * p.dy + b.dx * a.dy - b.dy * a.dx).abs()) / len;
-  }
-
-  static double _polygonPerimeter(List<Offset> pts) {
-    double p = 0;
-    for (var i = 0; i < pts.length; i++) {
-      p += (pts[(i + 1) % pts.length] - pts[i]).distance;
-    }
-    return p;
   }
 
   static double _polygonArea(List<Offset> pts) {

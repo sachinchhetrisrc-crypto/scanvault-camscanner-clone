@@ -200,8 +200,13 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
     final height = image.height;
     final rowStride = plane.bytesPerRow;
     final pixelStride = plane.bytesPerPixel ?? 1;
-    final sensorOrient = _controller?.description.sensorOrientation ?? 0;
-    final quarters = ((sensorOrient / 90).round()) % 4;
+    final desc = _controller?.description;
+    final sensorOrient = desc?.sensorOrientation ?? 0;
+    final rawQuarters = ((sensorOrient / 90).round()) % 4;
+    // Skip odd quarter-turns if the stream already delivers portrait frames (e.g. iOS).
+    final quarters = (rawQuarters.isOdd && width <= height) ? 0 : rawQuarters;
+    final isFront = desc?.lensDirection == CameraLensDirection.front;
+    final isBgra = Platform.isIOS;
 
     Isolate.run(() {
       return CvEngine.detectDocumentCornersFromLuma(
@@ -212,6 +217,8 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
         pixelStride: pixelStride,
         maxDim: 160,
         rotateQuarterTurns: quarters,
+        isBgra: isBgra,
+        mirrorHorizontal: isFront,
       );
     }).then((corners) {
       if (!mounted) return;
@@ -358,16 +365,20 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
     switch (_mode) {
       case ScanMode.single:
         // CamScanner-style flow: auto-find document edges -> show draggable
-        // 4-corner CropScreen with loupe -> warp & enhance on confirm.
-        final detected = await ImageFilters.detectCornersInIsolate(bytes);
-        final tempPath = await FileStorageService.instance
-            .saveExportFile('_tmp_crop_${DateTime.now().millisecondsSinceEpoch}.jpg', bytes);
+        // 4-corner CropScreen with loupe & edge bars -> warp & enhance on confirm.
+        final detection = await ImageFilters.detectCornersDetailedInIsolate(bytes);
+        final tempPath = await FileStorageService.instance.saveExportFile(
+          '_tmp_crop_${DateTime.now().millisecondsSinceEpoch}.jpg',
+          bytes,
+        );
         if (!mounted) return;
         final confirmedCorners = await Navigator.of(context).push<List<Offset>>(
           MaterialPageRoute(
             builder: (_) => CropScreen(
               originalPath: tempPath,
-              initialCorners: detected,
+              initialCorners: detection.corners,
+              autoDetectedFound: detection.found,
+              isCaptureConfirm: true,
             ),
           ),
         );

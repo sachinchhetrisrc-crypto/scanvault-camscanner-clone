@@ -57,14 +57,28 @@ class ImageFilters {
     return Isolate.run(() => processSync(request));
   }
 
-  /// Auto-detects 4 document corners off the UI thread.
-  static Future<List<Offset>> detectCornersInIsolate(Uint8List bytes) {
+  /// Auto-detects 4 document corners off the UI thread with found/confidence metadata.
+  static Future<DocumentDetectionResult> detectCornersDetailedInIsolate(
+    Uint8List bytes,
+  ) {
     return Isolate.run(() {
       final decoded = img.decodeImage(bytes);
-      if (decoded == null) return CvEngine.defaultCorners;
+      if (decoded == null) {
+        return const DocumentDetectionResult(
+          corners: CvEngine.defaultCorners,
+          found: false,
+          confidence: 0.0,
+        );
+      }
       final oriented = img.bakeOrientation(decoded);
-      return CvEngine.detectDocumentCorners(oriented);
+      return CvEngine.detectDocumentCornersDetailed(oriented);
     });
+  }
+
+  /// Auto-detects 4 document corners off the UI thread.
+  static Future<List<Offset>> detectCornersInIsolate(Uint8List bytes) async {
+    final res = await detectCornersDetailedInIsolate(bytes);
+    return res.corners;
   }
 
   /// Estimates text-line skew angle (degrees in -12..+12) off the UI thread.

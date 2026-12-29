@@ -8,6 +8,12 @@
 
 ScanVault replicates every core document scanning, classic computer vision enhancement, PDF management, annotation, and local vault feature of CamScanner—**strictly without AI, OCR cloud APIs, accounts, ads, or subscriptions.** Everything executes deterministically on-device.
 
+### What's New in v1.3.1
+- **Rebuilt Paper Edge Detection Engine:** Grayscale morphological closing erases dense printed text lines before edge/thresholding, paired with a 5-strategy detector (58th-percentile text-erased Canny, RGB border-color distance with MAD noise floor for pale paper on wood/beige desks, Otsu bright-paper, shadow-resistant illumination-normalized Otsu, and border-median contrast).
+- **Exact 4-Corner Simplification & Bowtie-Proof Ordering:** Visvalingam-Whyatt minimum-area-loss convex hull reduction guarantees exact 4 corners at any rotation angle, scored by normal-aligned gradient support along all 4 edges (38°–142° angles, 8%–98.5% frame area) with centroid-angle clockwise ordering.
+- **iOS/Front-Camera Frame Accuracy & Safe Batch Fallback:** True BGRA8888 RGB luminance extraction, portrait-frame rotation guard, and front-camera horizontal mirroring for live preview; batch auto-detect preserves full pages instead of blindly inset-cropping when no clear border is found.
+- **Upgraded `CropScreen` UX:** Adds 4 draggable mid-edge pill bar handles to shift entire edges in parallel and an honest auto-detection status pill (`Edges auto-detected` vs `No clear edge found`).
+
 ### What's New in v1.3.0
 - **CamScanner-Grade Auto Edge Detection & Capture-to-Crop Flow:** Multi-strategy classic CV detector (Canny + morphological closing, Otsu bright-paper segmentation, and border-median contrast with convexity/angle scoring), EMA-smoothed live viewfinder overlay aligned precisely to `CameraPreview` bounds, and automatic **Capture → Confirm 4-Corner Crop → Warp** flow in Single mode.
 - **N-Up PDF Layout (`1-up`, `2-up`, `4-up`, `6-up`):** Pack multiple pages per sheet with optional thin cut-guide borders.

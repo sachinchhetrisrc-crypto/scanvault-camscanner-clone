@@ -386,7 +386,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'ScanVault v1.3.0',
+                          'ScanVault v1.3.1',
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                         SizedBox(height: 2),

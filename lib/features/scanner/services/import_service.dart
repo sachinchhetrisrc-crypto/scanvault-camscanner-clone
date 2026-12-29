@@ -42,15 +42,17 @@ class ImportService {
         await FileStorageService.instance.saveOriginalBytes(pageId, sourceBytes);
 
     List<Offset> corners = CvEngine.fullCorners;
+    bool shouldCrop = false;
     if (overrideCorners != null && overrideCorners.length == 4) {
       corners = overrideCorners;
+      shouldCrop = true;
     } else if (autoDetectCorners) {
-      corners = await ImageFilters.detectCornersInIsolate(sourceBytes);
+      final detection = await ImageFilters.detectCornersDetailedInIsolate(sourceBytes);
+      if (detection.found) {
+        corners = detection.corners;
+        shouldCrop = true;
+      }
     }
-
-    final shouldCrop =
-        (overrideCorners != null && overrideCorners.length == 4) ||
-            autoDetectCorners;
 
     final processed = await ImageFilters.processInIsolate(
       ImageProcessRequest(

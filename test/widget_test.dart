@@ -292,4 +292,142 @@ void main() {
       expect(raw.contains('4-Up Sheet Verification'), isTrue);
     });
   });
+
+  group('Real-World Edge Detection Stress Tests', () {
+    bool pointInQuad(double x, double y, List<Offset> q) {
+      var inside = false;
+      for (var i = 0, j = q.length - 1; i < q.length; j = i++) {
+        final xi = q[i].dx, yi = q[i].dy;
+        final xj = q[j].dx, yj = q[j].dy;
+        final intersect = ((yi > y) != (yj > y)) &&
+            (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        if (intersect) inside = !inside;
+      }
+      return inside;
+    }
+
+    double maxCornerError(List<Offset> got, List<Offset> expected) {
+      double worst = 0;
+      for (var i = 0; i < 4; i++) {
+        final d = (got[i] - expected[i]).distance;
+        if (d > worst) worst = d;
+      }
+      return worst;
+    }
+
+    test('detects tilted perspective trapezoid accurately', () {
+      const w = 400, h = 500;
+      final expected = [
+        const Offset(0.24, 0.14),
+        const Offset(0.78, 0.18),
+        const Offset(0.86, 0.86),
+        const Offset(0.14, 0.80),
+      ];
+      final expectedPx = expected.map((p) => Offset(p.dx * w, p.dy * h)).toList();
+      final canvas = img.Image(width: w, height: h);
+      img.fill(canvas, color: img.ColorRgb8(55, 50, 48));
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          if (pointInQuad(x.toDouble(), y.toDouble(), expectedPx)) {
+            canvas.setPixelRgb(x, y, 245, 245, 242);
+          }
+        }
+      }
+      // Dense mock text inside trapezoid
+      for (var y = 130; y < 370; y += 18) {
+        for (var x = 120; x < 290; x++) {
+          if (pointInQuad(x.toDouble(), y.toDouble(), expectedPx)) {
+            canvas.setPixelRgb(x, y, 30, 30, 30);
+            canvas.setPixelRgb(x, y + 1, 30, 30, 30);
+          }
+        }
+      }
+      final res = CvEngine.detectDocumentCornersDetailed(canvas);
+      expect(res.found, isTrue);
+      expect(maxCornerError(res.corners, expected), lessThan(0.05));
+    });
+
+    test('detects pale paper on warm wood desk with similar brightness', () {
+      const w = 400, h = 500;
+      final expected = [
+        const Offset(0.15, 0.12),
+        const Offset(0.85, 0.12),
+        const Offset(0.85, 0.88),
+        const Offset(0.15, 0.88),
+      ];
+      final canvas = img.Image(width: w, height: h);
+      // Warm amber/wood desk luminance ~= 190
+      img.fill(canvas, color: img.ColorRgb8(225, 185, 125));
+      // Cool crisp off-white paper luminance ~= 196 (only 6 gray levels brighter!)
+      img.fillRect(
+        canvas,
+        x1: 60,
+        y1: 60,
+        x2: 340,
+        y2: 440,
+        color: img.ColorRgb8(190, 198, 206),
+      );
+      final res = CvEngine.detectDocumentCornersDetailed(canvas);
+      expect(res.found, isTrue);
+      expect(maxCornerError(res.corners, expected), lessThan(0.05));
+    });
+
+    test('detects white paper with heavy diagonal shadow across half the page', () {
+      const w = 400, h = 500;
+      final expected = [
+        const Offset(0.18, 0.14),
+        const Offset(0.82, 0.14),
+        const Offset(0.82, 0.86),
+        const Offset(0.18, 0.86),
+      ];
+      final canvas = img.Image(width: w, height: h);
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          final inShadow = (x * 0.8 + y) > 420;
+          final shade = inShadow ? 0.45 : 1.0;
+          final inPage = x >= 72 && x <= 328 && y >= 70 && y <= 430;
+          final baseR = inPage ? 245 : 80;
+          final baseG = inPage ? 245 : 70;
+          final baseB = inPage ? 242 : 62;
+          canvas.setPixelRgb(
+            x,
+            y,
+            (baseR * shade).round(),
+            (baseG * shade).round(),
+            (baseB * shade).round(),
+          );
+        }
+      }
+      final res = CvEngine.detectDocumentCornersDetailed(canvas);
+      expect(res.found, isTrue);
+      expect(maxCornerError(res.corners, expected), lessThan(0.06));
+    });
+
+    test('handles BGRA8888 true luma detection on iOS frames', () {
+      const w = 200, h = 240;
+      final bgra = Uint8List(w * h * 4);
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          final idx = (y * w + x) * 4;
+          final inPage = x >= 32 && x <= 168 && y >= 30 && y <= 210;
+          bgra[idx] = inPage ? 235 : 40; // B
+          bgra[idx + 1] = inPage ? 240 : 45; // G
+          bgra[idx + 2] = inPage ? 242 : 50; // R
+          bgra[idx + 3] = 255; // A
+        }
+      }
+      final corners = CvEngine.detectDocumentCornersFromLuma(
+        bgra,
+        w,
+        h,
+        rowStride: w * 4,
+        pixelStride: 4,
+        isBgra: true,
+      );
+      expect(corners, isNotNull);
+      expect(corners!.length, 4);
+      expect(corners[0].dx, closeTo(0.16, 0.06));
+      expect(corners[0].dy, closeTo(0.125, 0.06));
+    });
+  });
 }
