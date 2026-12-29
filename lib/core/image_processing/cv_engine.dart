@@ -97,7 +97,7 @@ class CvEngine {
     );
     if (best == null) {
       return const DocumentDetectionResult(
-        corners: defaultCorners,
+        corners: fullCorners,
         found: false,
         confidence: 0.0,
       );
@@ -242,23 +242,22 @@ class CvEngine {
         : source;
 
     final lums = List<double>.filled(w * h, 0);
-    double sumLum = 0;
     for (var y = 0; y < h; y++) {
       for (var x = 0; x < w; x++) {
         final px = small.getPixel(x, y);
-        final lum = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
-        lums[y * w + x] = lum;
-        sumLum += lum;
+        lums[y * w + x] = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
       }
     }
-    final threshold = (sumLum / (w * h)) * 0.78;
+    // Flatten shadows before separating ink pixels so half-page shadows are never treated as ink
+    final norm = _normalizeIllumination(lums, w, h);
+    const threshold = 158.0;
     final cx = w * 0.5;
     final cy = h * 0.5;
     final inkX = <double>[];
     final inkY = <double>[];
-    for (var y = (h * 0.05).round(); y < (h * 0.95).round(); y++) {
-      for (var x = (w * 0.05).round(); x < (w * 0.95).round(); x++) {
-        if (lums[y * w + x] < threshold) {
+    for (var y = (h * 0.08).round(); y < (h * 0.92).round(); y++) {
+      for (var x = (w * 0.08).round(); x < (w * 0.92).round(); x++) {
+        if (norm[y * w + x] < threshold) {
           inkX.add(x - cx);
           inkY.add(y - cy);
         }
@@ -358,7 +357,37 @@ class CvEngine {
       colorGrad = _rgbGradientMag(sr, sg, sb, w, h);
     }
 
+    // Estimate central paper reference color/luminance (80th percentile ignores text & shadows)
+    final paperRef = _estimateCentralPaperRef(
+      smooth,
+      w,
+      h,
+      rArr: sr,
+      gArr: sg,
+      bArr: sb,
+    );
+
     final candidates = <({List<Offset> quad, double score})>[];
+
+    void addCandidate(List<Offset> ordered, {double bonus = 1.0}) {
+      final score = _scoreQuad(
+        ordered,
+        w,
+        h,
+        grad.gx,
+        grad.gy,
+        grad.mag,
+        smooth,
+        paperRef,
+        sr: sr,
+        sg: sg,
+        sb: sb,
+        colorGrad: colorGrad,
+      ) * bonus;
+      if (score > 0.0) {
+        candidates.add((quad: ordered, score: score));
+      }
+    }
 
     void addFromPoints(List<Offset> pts, {double bonus = 1.0}) {
       if (pts.length < 4) return;
@@ -376,18 +405,7 @@ class CvEngine {
             )
             .toList(),
       );
-      final score = _scoreQuad(
-        ordered,
-        w,
-        h,
-        grad.gx,
-        grad.gy,
-        grad.mag,
-        colorGrad: colorGrad,
-      ) * bonus;
-      if (score > 0.0) {
-        candidates.add((quad: ordered, score: score));
-      }
+      addCandidate(ordered, bonus: bonus);
     }
 
     // Strategy 1: Text-erased Canny edge detection + morphological closing
@@ -441,25 +459,47 @@ class CvEngine {
       addFromPoints(diffBoundary, bonus: 1.08);
     }
 
+    // Strategy 6: Robust inward border-ray straight-line fit
+    // Specifically nails close-up full-frame documents (85–100% of frame)
+    // and ignores thumbs/fingers holding one side of the page!
+    final rayQuad = _detectBorderRayQuad(
+      smooth,
+      w,
+      h,
+      paperRef,
+      sr: sr,
+      sg: sg,
+      sb: sb,
+    );
+    if (rayQuad != null) {
+      addCandidate(rayQuad, bonus: 1.25);
+    }
+
     if (candidates.isEmpty) return null;
     candidates.sort((a, b) => b.score.compareTo(a.score));
     return candidates.first;
   }
 
-  /// Scores a candidate quadrilateral by geometry AND real image gradient
-  /// support along all 4 sides.
+  /// Scores a candidate quadrilateral by geometry, real gradient edge alignment,
+  /// AND inside-vs-outside paper contrast (so interior ruled lines with white
+  /// paper on both sides can never beat the real outer boundary of the sheet).
   static double _scoreQuad(
     List<Offset> quad,
     int w,
     int h,
     List<double> gx,
     List<double> gy,
-    List<double> mag, {
+    List<double> mag,
+    List<double> smooth,
+    ({double r, double g, double b, double lum, bool hasRgb}) paperRef, {
+    List<double>? sr,
+    List<double>? sg,
+    List<double>? sb,
     List<double>? colorGrad,
   }) {
     if (quad.length != 4) return 0.0;
     final area = _polygonArea(quad);
-    if (area < 0.08 || area > 0.985) return 0.0;
+    if (area < 0.08 || area > 1.0) return 0.0;
 
     // Convexity + perspective-friendly angle check (38°..142°)
     double? sign;
@@ -489,10 +529,17 @@ class CvEngine {
       angleScore *= (1.0 - (deg - 90.0).abs() / 190.0);
     }
 
-    // Check real image edge gradient support along all 4 sides
+    // Quad centroid for unambiguous inward normal orientation
+    final qcx = (quad[0].dx + quad[1].dx + quad[2].dx + quad[3].dx) * 0.25 * (w - 1);
+    final qcy = (quad[0].dy + quad[1].dy + quad[2].dy + quad[3].dy) * 0.25 * (h - 1);
+
     double totalEdgeSupport = 0.0;
-    int strongSides = 0;
-    const samplesPerSide = 14;
+    double totalContrastScore = 0.0;
+    int validSides = 0;
+    int interiorSides = 0;
+    int contrastFailedSides = 0;
+    const samplesPerSide = 16;
+
     for (var s = 0; s < 4; s++) {
       final p0 = Offset(quad[s].dx * (w - 1), quad[s].dy * (h - 1));
       final p1 = Offset(
@@ -502,23 +549,48 @@ class CvEngine {
       final dir = p1 - p0;
       final len = dir.distance;
       if (len < 4) return 0.0;
-      final nx = -dir.dy / len;
-      final ny = dir.dx / len;
 
+      // Inward normal pointing toward quad centroid
+      var nx = -dir.dy / len;
+      var ny = dir.dx / len;
+      final mx = (p0.dx + p1.dx) * 0.5;
+      final my = (p0.dy + p1.dy) * 0.5;
+      if ((qcx - mx) * nx + (qcy - my) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+
+      // Check how many samples sit right on the frame border (no background outside)
+      int onBorderCount = 0;
       int hits = 0;
       double sideSum = 0;
+      final insideVals = <double>[];
+      final outsideVals = <double>[];
+      final stepDiffs = <double>[];
+
       for (var k = 1; k < samplesPerSide; k++) {
         final t = k / samplesPerSide;
         final cx = p0.dx + dir.dx * t;
         final cy = p0.dy + dir.dy * t;
 
-        // Check a small +/- 2px band along the edge normal for robustness
+        final outX = cx - nx * 5.0;
+        final outY = cy - ny * 5.0;
+        final onBorder = outX < 0 || outX >= w || outY < 0 || outY >= h;
+
+        if (onBorder) {
+          onBorderCount++;
+          final ix = (cx + nx * 3.0).round().clamp(1, w - 2);
+          final iy = (cy + ny * 3.0).round().clamp(1, h - 2);
+          insideVals.add(smooth[iy * w + ix]);
+          continue;
+        }
+
+        // Check a small +/- 2px band along the edge normal for gradient support
         double bestG = 0.0;
         for (var off = -2; off <= 2; off++) {
           final sx = (cx + nx * off).round().clamp(1, w - 2);
           final sy = (cy + ny * off).round().clamp(1, h - 2);
           final idx = sy * w + sx;
-          // Project gradient onto edge normal so edges running along the side score highest
           final aligned = (gx[idx] * nx + gy[idx] * ny).abs();
           final gVal = colorGrad != null
               ? math.max(aligned, colorGrad[idx] * 0.75)
@@ -527,21 +599,85 @@ class CvEngine {
         }
         sideSum += math.min(120.0, bestG);
         if (bestG > 14.0) hits++;
+
+        // Inside-vs-outside contrast step check (defeats interior ruled lines!)
+        final ix = (cx + nx * 5.0).round().clamp(0, w - 1);
+        final iy = (cy + ny * 5.0).round().clamp(0, h - 1);
+        final ox = outX.round().clamp(0, w - 1);
+        final oy = outY.round().clamp(0, h - 1);
+        final iIdx = iy * w + ix;
+        final oIdx = oy * w + ox;
+        final iL = smooth[iIdx];
+        final oL = smooth[oIdx];
+        insideVals.add(iL);
+        outsideVals.add(oL);
+        if (sr != null && sg != null && sb != null) {
+          final dr = sr[iIdx] - sr[oIdx];
+          final dg = sg[iIdx] - sg[oIdx];
+          final db = sb[iIdx] - sb[oIdx];
+          stepDiffs.add(math.sqrt(dr * dr + dg * dg + db * db));
+        } else {
+          stepDiffs.add((iL - oL).abs());
+        }
       }
 
-      final sideSupport = sideSum / ((samplesPerSide - 1) * 120.0);
+      // Side lies along the image frame edge (close-up scan touching frame)
+      final borderRatio = onBorderCount / (samplesPerSide - 1);
+      if (borderRatio >= 0.6) {
+        validSides++;
+        totalEdgeSupport += 0.62;
+        totalContrastScore += 0.62;
+        continue;
+      }
+
+      interiorSides++;
+      final interiorSamples = (samplesPerSide - 1) - onBorderCount;
+      final sideSupport = interiorSamples > 0
+          ? sideSum / (interiorSamples * 120.0)
+          : 0.0;
+
+      // Robust step contrast: if BOTH inside & outside match white paper,
+      // this is an interior printed line or table border, NOT the paper edge!
+      stepDiffs.sort();
+      final medStep = stepDiffs.isEmpty
+          ? 0.0
+          : stepDiffs[(stepDiffs.length * 0.55).floor().clamp(0, stepDiffs.length - 1)];
+      final p75Step = stepDiffs.isEmpty
+          ? 0.0
+          : stepDiffs[(stepDiffs.length * 0.75).floor().clamp(0, stepDiffs.length - 1)];
+
+      insideVals.sort();
+      outsideVals.sort();
+      final inLum = insideVals.isEmpty
+          ? 0.0
+          : insideVals[(insideVals.length * 0.6).floor().clamp(0, insideVals.length - 1)];
+      final outLum = outsideVals.isEmpty
+          ? 0.0
+          : outsideVals[(outsideVals.length * 0.5).floor().clamp(0, outsideVals.length - 1)];
+
+      final bothBrightPaper =
+          inLum >= paperRef.lum * 0.74 && outLum >= paperRef.lum * 0.74 && medStep < 26.0;
+      if (bothBrightPaper || (medStep < 14.0 && p75Step < 24.0)) {
+        contrastFailedSides++;
+      }
+
+      final contrastScore = (math.max(medStep, p75Step * 0.8) / 70.0).clamp(0.0, 1.0);
       totalEdgeSupport += sideSupport;
-      if (hits >= (samplesPerSide * 0.35).floor()) {
-        strongSides++;
+      totalContrastScore += contrastScore;
+      if (hits >= (interiorSamples * 0.32).floor() && !bothBrightPaper) {
+        validSides++;
       }
     }
 
-    // Require at least 3 of 4 sides to sit on genuine image edges
-    if (strongSides < 3) return 0.0;
+    // Reject quads where interior sides cut straight across white paper (e.g. ruled lines!)
+    if (contrastFailedSides > 0) return 0.0;
+    if (validSides < 3 && interiorSides >= 3) return 0.0;
 
     final avgEdgeSupport = (totalEdgeSupport / 4.0).clamp(0.05, 1.0);
-    // Combined score balances paper size, edge alignment, and angle sanity
-    return math.pow(area, 0.55) * (0.35 + 0.65 * avgEdgeSupport) * (0.45 + 0.55 * angleScore);
+    final avgContrast = (totalContrastScore / 4.0).clamp(0.05, 1.0);
+    return math.pow(area, 0.72) *
+        (0.25 + 0.35 * avgEdgeSupport + 0.40 * avgContrast) *
+        (0.55 + 0.45 * angleScore);
   }
 
   /// Centroid-angle clockwise corner ordering (bowtie-proof for any tilt):
@@ -774,6 +910,261 @@ class CvEngine {
     return samples[samples.length ~/ 2];
   }
 
+  /// Estimates the clean paper color/brightness from the central 30–70% region
+  /// using the 80th percentile so text, ruled lines, stamps, and edge thumbs
+  /// are completely ignored.
+  static ({double r, double g, double b, double lum, bool hasRgb})
+      _estimateCentralPaperRef(
+    List<double> gray,
+    int w,
+    int h, {
+    List<double>? rArr,
+    List<double>? gArr,
+    List<double>? bArr,
+  }) {
+    final x0 = (w * 0.25).round();
+    final x1 = (w * 0.75).round();
+    final y0 = (h * 0.25).round();
+    final y1 = (h * 0.75).round();
+    final ls = <double>[];
+    final rs = <double>[];
+    final gs = <double>[];
+    final bs = <double>[];
+    final hasRgb = rArr != null && gArr != null && bArr != null;
+
+    for (var y = y0; y < y1; y += 2) {
+      final row = y * w;
+      for (var x = x0; x < x1; x += 2) {
+        ls.add(gray[row + x]);
+        if (hasRgb) {
+          rs.add(rArr[row + x]);
+          gs.add(gArr[row + x]);
+          bs.add(bArr[row + x]);
+        }
+      }
+    }
+    ls.sort();
+    final lum = ls.isEmpty
+        ? 220.0
+        : ls[(ls.length * 0.80).floor().clamp(0, ls.length - 1)];
+    if (!hasRgb) {
+      return (r: lum, g: lum, b: lum, lum: lum, hasRgb: false);
+    }
+    rs.sort();
+    gs.sort();
+    bs.sort();
+    final pIdx = (rs.length * 0.80).floor().clamp(0, rs.length - 1);
+    return (
+      r: rs[pIdx],
+      g: gs[pIdx],
+      b: bs[pIdx],
+      lum: lum,
+      hasRgb: true,
+    );
+  }
+
+  /// Shoots parallel rays inward from all 4 image borders and robustly fits
+  /// straight lines (Theil-Sen median slope + trimmed least-squares) to the
+  /// first sustained paper pixels. Excels on close-up full-frame documents
+  /// and completely ignores thumbs/fingers holding one side of the page.
+  static List<Offset>? _detectBorderRayQuad(
+    List<double> smooth,
+    int w,
+    int h,
+    ({double r, double g, double b, double lum, bool hasRgb}) ref, {
+    List<double>? sr,
+    List<double>? sg,
+    List<double>? sb,
+  }) {
+    if (ref.lum < 85.0) return null;
+    final hasRgb = ref.hasRgb && sr != null && sg != null && sb != null;
+    final safeRefLum = math.max(1.0, ref.lum);
+    final pr = ref.r / safeRefLum;
+    final pg = ref.g / safeRefLum;
+    final pb = ref.b / safeRefLum;
+
+    bool isPaper(int x, int y) {
+      final idx = y * w + x;
+      final lum = smooth[idx];
+      if (lum < ref.lum * 0.56) return false;
+      if (!hasRgb) return true;
+      final denom = math.max(1.0, lum);
+      final cr = sr[idx] / denom;
+      final cg = sg[idx] / denom;
+      final cb = sb[idx] / denom;
+      final chromaDiff = (cr - pr).abs() + (cg - pg).abs() + (cb - pb).abs();
+      return chromaDiff <= 0.30;
+    }
+
+    const numRays = 36;
+    const minRun = 4;
+
+    // Fit d(u) = m * u + b for each side, where u is normalized [0..1] along side
+    // and d is distance inward from border in normalized [0..1] frame coords.
+    final topPts = <Offset>[];
+    final botPts = <Offset>[];
+    final maxDy = (h * 0.38).round();
+    for (var i = 0; i < numRays; i++) {
+      final u = 0.08 + 0.84 * (i / (numRays - 1));
+      final x = (u * (w - 1)).round().clamp(0, w - 1);
+
+      var run = 0;
+      double? hitTop;
+      for (var y = 0; y < maxDy; y++) {
+        if (isPaper(x, y)) {
+          run++;
+          if (run >= minRun) {
+            hitTop = (y - minRun + 1) / (h - 1);
+            break;
+          }
+        } else {
+          run = 0;
+        }
+      }
+      if (hitTop != null) topPts.add(Offset(u, hitTop));
+
+      run = 0;
+      double? hitBot;
+      for (var d = 0; d < maxDy; d++) {
+        final y = h - 1 - d;
+        if (isPaper(x, y)) {
+          run++;
+          if (run >= minRun) {
+            hitBot = (d - minRun + 1) / (h - 1);
+            break;
+          }
+        } else {
+          run = 0;
+        }
+      }
+      if (hitBot != null) botPts.add(Offset(u, hitBot));
+    }
+
+    final leftPts = <Offset>[];
+    final rightPts = <Offset>[];
+    final maxDx = (w * 0.38).round();
+    for (var i = 0; i < numRays; i++) {
+      final v = 0.08 + 0.84 * (i / (numRays - 1));
+      final y = (v * (h - 1)).round().clamp(0, h - 1);
+
+      var run = 0;
+      double? hitLeft;
+      for (var x = 0; x < maxDx; x++) {
+        if (isPaper(x, y)) {
+          run++;
+          if (run >= minRun) {
+            hitLeft = (x - minRun + 1) / (w - 1);
+            break;
+          }
+        } else {
+          run = 0;
+        }
+      }
+      if (hitLeft != null) leftPts.add(Offset(v, hitLeft));
+
+      run = 0;
+      double? hitRight;
+      for (var d = 0; d < maxDx; d++) {
+        final x = w - 1 - d;
+        if (isPaper(x, y)) {
+          run++;
+          if (run >= minRun) {
+            hitRight = (d - minRun + 1) / (w - 1);
+            break;
+          }
+        } else {
+          run = 0;
+        }
+      }
+      if (hitRight != null) rightPts.add(Offset(v, hitRight));
+    }
+
+    final topLine = _fitRobustEdgeLine(topPts);
+    final botLine = _fitRobustEdgeLine(botPts);
+    final leftLine = _fitRobustEdgeLine(leftPts);
+    final rightLine = _fitRobustEdgeLine(rightPts);
+    if (topLine == null || botLine == null || leftLine == null || rightLine == null) {
+      return null;
+    }
+
+    // Convert into explicit 2D lines:
+    // Top:    y = mT * x + bT
+    // Bottom: y = (1 - bB) - mB * x
+    // Left:   x = mL * y + bL
+    // Right:  x = (1 - bR) - mR * y
+    Offset intersectHorizVert(double my, double by, double mx, double bx) {
+      final denom = 1.0 - my * mx;
+      if (denom.abs() < 1e-4) {
+        return Offset(bx.clamp(0.0, 1.0), by.clamp(0.0, 1.0));
+      }
+      final x = (mx * by + bx) / denom;
+      final y = my * x + by;
+      return Offset(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+    }
+
+    final tl = intersectHorizVert(topLine.m, topLine.b, leftLine.m, leftLine.b);
+    final tr = intersectHorizVert(topLine.m, topLine.b, -rightLine.m, 1.0 - rightLine.b);
+    final br = intersectHorizVert(-botLine.m, 1.0 - botLine.b, -rightLine.m, 1.0 - rightLine.b);
+    final bl = intersectHorizVert(-botLine.m, 1.0 - botLine.b, leftLine.m, leftLine.b);
+
+    return orderCorners([tl, tr, br, bl]);
+  }
+
+  /// Robust Theil-Sen median slope + trimmed least-squares fit for edge rays.
+  static ({double m, double b})? _fitRobustEdgeLine(List<Offset> pts) {
+    if (pts.length < 8) return null;
+
+    // If nearly all rays start immediately on paper at the frame edge, keep border flush
+    final atEdge = pts.where((p) => p.dy <= 0.008).length;
+    if (atEdge >= pts.length * 0.72) {
+      return (m: 0.0, b: 0.0);
+    }
+
+    // Ignore exact-border rays only when a clear majority found an interior edge
+    final interior = pts.where((p) => p.dy > 0.008).toList();
+    final usePts = interior.length >= pts.length * 0.55 ? interior : pts;
+
+    final slopes = <double>[];
+    for (var i = 0; i < usePts.length; i++) {
+      for (var j = i + 1; j < usePts.length; j++) {
+        final dx = usePts[j].dx - usePts[i].dx;
+        if (dx.abs() < 0.14) continue;
+        final s = (usePts[j].dy - usePts[i].dy) / dx;
+        if (s.abs() <= 0.65) slopes.add(s);
+      }
+    }
+    if (slopes.isEmpty) return (m: 0.0, b: 0.0);
+    slopes.sort();
+    final medM = slopes[slopes.length ~/ 2];
+
+    final intercepts = usePts.map((p) => p.dy - medM * p.dx).toList()..sort();
+    final medB = intercepts[intercepts.length ~/ 2];
+
+    // Trimmed OLS on inliers (rejects thumb/finger bumps & corner noise!)
+    final inliers = usePts
+        .where((p) => (p.dy - (medM * p.dx + medB)).abs() <= 0.025)
+        .toList();
+    if (inliers.length < 5) {
+      return (m: medM, b: medB);
+    }
+
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (final p in inliers) {
+      sx += p.dx;
+      sy += p.dy;
+      sxx += p.dx * p.dx;
+      sxy += p.dx * p.dy;
+    }
+    final n = inliers.length.toDouble();
+    final denom = n * sxx - sx * sx;
+    if (denom.abs() < 1e-6) {
+      return (m: medM, b: medB);
+    }
+    final m = ((n * sxy - sx * sy) / denom).clamp(-0.65, 0.65);
+    final b = (sy - m * sx) / n;
+    return (m: m, b: b);
+  }
+
   static ({List<double> gx, List<double> gy, List<double> mag}) _sobelGradients(
     List<double> gray,
     int w,
@@ -929,18 +1320,12 @@ class CvEngine {
         visited[start] = true;
         final boundary = <Offset>[];
         var area = 0;
-        bool touchTop = false, touchBot = false, touchLeft = false, touchRight = false;
 
         while (queue.isNotEmpty) {
           final idx = queue.removeLast();
           final cx = idx % w;
           final cy = idx ~/ w;
           area++;
-
-          if (cy <= 1) touchTop = true;
-          if (cy >= h - 2) touchBot = true;
-          if (cx <= 1) touchLeft = true;
-          if (cx >= w - 2) touchRight = true;
 
           var isBoundary = false;
           for (var dy = -1; dy <= 1; dy++) {
@@ -966,15 +1351,9 @@ class CvEngine {
           }
         }
 
-        final touches = (touchTop ? 1 : 0) +
-            (touchBot ? 1 : 0) +
-            (touchLeft ? 1 : 0) +
-            (touchRight ? 1 : 0);
-
         if (area > bestArea &&
             area >= (w * h * 0.08) &&
-            area <= (w * h * 0.96) &&
-            touches < 4) {
+            area <= (w * h * 0.996)) {
           bestArea = area;
           bestBoundary = boundary;
         }

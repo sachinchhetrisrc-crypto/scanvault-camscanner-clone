@@ -429,5 +429,65 @@ void main() {
       expect(corners[0].dx, closeTo(0.16, 0.06));
       expect(corners[0].dy, closeTo(0.125, 0.06));
     });
+
+    test('does not chop ruled full-frame sheet or get fooled by a thumb on left edge', () {
+      const w = 400, h = 500;
+      final canvas = img.Image(width: w, height: h);
+      img.fill(canvas, color: img.ColorRgb8(242, 240, 244));
+      // Small dark desk corner top-left & thin right strip
+      img.fillRect(canvas, x1: 0, y1: 0, x2: 18, y2: 20, color: img.ColorRgb8(40, 30, 28));
+      img.fillRect(canvas, x1: 390, y1: 0, x2: 399, y2: 499, color: img.ColorRgb8(38, 32, 30));
+      // Heavy horizontal ruled lines across the entire sheet (including at y=70%)
+      for (var y = 60; y < 480; y += 22) {
+        img.drawLine(canvas, x1: 12, y1: y, x2: 388, y2: y, color: img.ColorRgb8(110, 110, 115));
+      }
+      // Strong divider line at 70% height (mimics Superintendent's Sign line)
+      img.fillRect(canvas, x1: 12, y1: 348, x2: 388, y2: 351, color: img.ColorRgb8(40, 40, 42));
+      // Orange thumb gripping left margin
+      img.fillCircle(canvas, x: 10, y: 265, radius: 26, color: img.ColorRgb8(190, 88, 32));
+
+      final res = CvEngine.detectDocumentCornersDetailed(canvas);
+      // Must preserve bottom of the sheet (never cut at the 70% ruled line!)
+      expect(res.corners[2].dy, greaterThan(0.95));
+      expect(res.corners[3].dy, greaterThan(0.95));
+      // Must stay near the real top & right boundaries
+      expect(res.corners[0].dy, lessThan(0.05));
+      expect(res.corners[1].dx, greaterThan(0.94));
+    });
+
+    test('Magic Color flattens uneven purple/gray shadow to pure white while keeping blue ink vivid', () {
+      const w = 320, h = 400;
+      final canvas = img.Image(width: w, height: h);
+      for (var y = 0; y < h; y++) {
+        final t = y / (h - 1);
+        final bgR = (248 - 72 * t).round();
+        final bgG = (248 - 78 * t).round();
+        final bgB = (250 - 60 * t).round(); // purplish shadow at bottom
+        for (var x = 0; x < w; x++) {
+          canvas.setPixelRgb(x, y, bgR, bgG, bgB);
+        }
+      }
+      // Faint back-page bleed-through near middle
+      img.fillRect(canvas, x1: 120, y1: 160, x2: 200, y2: 165, color: img.ColorRgb8(205, 200, 210));
+      // Dark black printed stroke in shadowed lower half
+      img.fillRect(canvas, x1: 40, y1: 310, x2: 220, y2: 318, color: img.ColorRgb8(25, 25, 28));
+      // Blue ballpoint stroke
+      img.fillRect(canvas, x1: 40, y1: 220, x2: 180, y2: 226, color: img.ColorRgb8(38, 65, 165));
+
+      final enhanced = ImageFilters.applyFilter(canvas, DocumentFilter.magicColor);
+      // Top and shadowed bottom paper must both flatten to pure crisp white
+      final topPaper = enhanced.getPixel(160, 40);
+      final botPaper = enhanced.getPixel(160, 360);
+      expect(topPaper.r, greaterThanOrEqualTo(248));
+      expect(botPaper.r, greaterThanOrEqualTo(245));
+      expect(botPaper.g, greaterThanOrEqualTo(245));
+      expect(botPaper.b, greaterThanOrEqualTo(245));
+      // Black printed ink stays jet-dark
+      final blackInk = enhanced.getPixel(100, 314);
+      expect(blackInk.r, lessThan(60));
+      // Blue ballpoint stroke stays clearly blue (b >> r)
+      final blueInk = enhanced.getPixel(100, 223);
+      expect(blueInk.b - blueInk.r, greaterThan(60));
+    });
   });
 }
