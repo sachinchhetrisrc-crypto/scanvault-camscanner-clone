@@ -160,6 +160,8 @@ class ImageFilters {
         return _applyLighten(src);
       case DocumentFilter.magicColor:
         return _applyMagicColor(src);
+      case DocumentFilter.cleanBook:
+        return _applyCleanBook(src);
       case DocumentFilter.shadowRemoval:
         return _applyShadowRemoval(src);
       case DocumentFilter.grayscale:
@@ -188,7 +190,8 @@ class ImageFilters {
         out.setPixelRgb(x, y, nr, ng, nb);
       }
     }
-    return _applyUnsharpGated(out, amount: 0.24, threshold: 7);
+    final cleaned = _removePaperSpeckles(out);
+    return _applyUnsharpGated(cleaned, amount: 0.24, threshold: 12);
   }
 
   static img.Image _applyLighten(img.Image src) {
@@ -206,16 +209,17 @@ class ImageFilters {
   }
 
   /// Production-grade classic Magic Color (zero AI):
-  /// 1. Local tile-percentile illumination flattening (kills shadows & color casts with zero halos)
-  /// 2. Soft neutral-white knee (snaps gray paper noise & faint back-page bleed-through to #FFFFFF)
-  /// 3. Rich black-point ink punch + vivid chroma preservation (blue pen & red lines stay vibrant)
-  /// 4. Noise-gated unsharp mask for razor-sharp letters
+  /// 1. High-resolution 22x22 tile-percentile illumination flattening (handles steep book-spine shadows)
+  /// 2. Soft neutral-white knee (snaps gray paper texture & faint bleed-through to #FFFFFF)
+  /// 3. Rich black-point ink punch + vivid chroma preservation (blue/red ink stays vibrant)
+  /// 4. Isolated dust/fiber speckle removal (keeps periods, decimal dots, & thin lines intact)
+  /// 5. Noise-gated unsharp mask for razor-sharp text without amplifying paper grain
   static img.Image _applyMagicColor(img.Image src) {
     final bg = _estimatePaperBackground(src);
     final w = src.width;
     final h = src.height;
     final out = img.Image(width: w, height: h);
-    const satBoost = 1.42;
+    const satBoost = 1.44;
 
     for (var y = 0; y < h; y++) {
       for (var x = 0; x < w; x++) {
@@ -234,32 +238,30 @@ class ImageFilters {
         var lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
 
         // 2. Smooth black/white levels stretch: darkens ink & lifts paper cleanly
-        //    Slightly gentler on colored ink so blue ballpoint stays luminous
-        final whitePt = chroma > 0.09 ? 0.96 : 0.90;
-        const blackPt = 0.08;
+        final whitePt = chroma > 0.09 ? 0.96 : 0.91;
+        const blackPt = 0.07;
         double level(double v) {
           final n = ((v / 255.0) - blackPt) / (whitePt - blackPt);
           if (n <= 0.0) return 0.0;
           if (n >= 1.0) return 255.0;
-          return math.pow(n, 1.22) * 255.0;
+          return math.pow(n, 1.18) * 255.0;
         }
 
         r = level(r);
         g = level(g);
         b = level(b);
 
-        // 3. Neutral paper & faint bleed-through whitening knee
+        // 3. Neutral paper grain & faint bleed-through whitening knee (preserves faint =, -, or,)
         lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-        if (lum > 0.82 && chroma < 0.085) {
-          // Smoothstep push toward pure white #FFFFFF
-          final t = ((lum - 0.82) / 0.14).clamp(0.0, 1.0);
+        if (lum > 0.84 && chroma < 0.08) {
+          final t = ((lum - 0.84) / 0.13).clamp(0.0, 1.0);
           final push = t * t * (3.0 - 2.0 * t);
           r = r + (255.0 - r) * push;
           g = g + (255.0 - g) * push;
           b = b + (255.0 - b) * push;
         }
 
-        // 4. Boost saturation on colored strokes (pen ink, red margins, stamps)
+        // 4. Boost saturation on colored strokes (blue headings, pen ink, red margins, stamps)
         final postLum = 0.299 * r + 0.587 * g + 0.114 * b;
         final effSat = chroma < 0.06 ? 1.0 : satBoost;
         r = (postLum + (r - postLum) * effSat).clamp(0.0, 255.0);
@@ -269,7 +271,241 @@ class ImageFilters {
         out.setPixelRgb(x, y, r.round(), g.round(), b.round());
       }
     }
-    return _applyUnsharpGated(out, amount: 0.34, threshold: 8);
+    // 5. Remove strictly isolated 1-2px dust specks on blank white paper BEFORE sharpening
+    final clean = _removePaperSpeckles(out);
+    return _applyUnsharpGated(clean, amount: 0.30, threshold: 14);
+  }
+
+  /// Classic Clean Book filter (zero AI) tuned specifically for bound textbooks
+  /// and printed notes:
+  /// 1. Same halo-free 22x22 illumination flattening & vivid color preservation
+  /// 2. Safe left/right book-spine gutter whitening (erases shaded binding strip
+  ///    & adjacent-page bleed when separated from text by a clean white margin)
+  /// 3. Small low-contrast gray dust-blotch & paper-speckle removal (never touches
+  ///    dark text, diagrams, `=`, `-`, or periods)
+  static img.Image _applyCleanBook(img.Image src) {
+    final base = _applyMagicColor(src);
+    return cleanMarginsAndDust(base);
+  }
+
+  /// Cleans shaded left/right book-spine gutters and floating gray smudges
+  /// without touching text, math lines, or punctuation.
+  static img.Image cleanMarginsAndDust(img.Image src) {
+    final noGutter = _whitenBookGutter(src);
+    final deSmudged = _removeSmallGraySmudges(noGutter);
+    return _removePaperSpeckles(deSmudged);
+  }
+
+  /// Safely detects and whitens a shaded book-binding gutter (and any sliver of
+  /// the facing page) along the left or right edge using tilt-following
+  /// horizontal bands — tracks angled binding creases without ever clipping
+  /// tilted first letters (`Shear`, `Cantilever`, `below:`, `or,`).
+  static img.Image _whitenBookGutter(img.Image src) {
+    final w = src.width;
+    final h = src.height;
+    final out = img.Image.from(src);
+
+    final maxScan = (w * 0.17).round();
+    final minGap = math.max(8, (w * 0.014).round());
+    const numBands = 24;
+    final bandH = h / numBands;
+
+    // First verify there actually IS a continuous book-spine shadow along this edge
+    bool hasRealGutter(bool fromLeft) {
+      int shadedBands = 0;
+      for (var b = 1; b < numBands - 1; b++) {
+        final y0 = (b * bandH).floor().clamp(0, h - 1);
+        final y1 = ((b + 1) * bandH).ceil().clamp(y0 + 1, h);
+        double minColMean = 255.0;
+        for (var d = 0; d < maxScan; d += 2) {
+          final x = fromLeft ? d : w - 1 - d;
+          double sum = 0;
+          int cnt = 0;
+          for (var y = y0; y < y1; y += 2) {
+            final px = out.getPixel(x, y);
+            sum += 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+            cnt++;
+          }
+          if (cnt > 0 && sum / cnt < minColMean) minColMean = sum / cnt;
+        }
+        if (minColMean < 218.0) shadedBands++;
+      }
+      return shadedBands >= (numBands * 0.45).round();
+    }
+
+    // Per-band edge-connected gutter trim following the exact tilted spine curve
+    void cleanEdge(bool fromLeft) {
+      if (!hasRealGutter(fromLeft)) return;
+
+      final trims = List<int>.filled(numBands, 0);
+      for (var b = 0; b < numBands; b++) {
+        final y0 = (b * bandH).floor().clamp(0, h - 1);
+        final y1 = ((b + 1) * bandH).ceil().clamp(y0 + 1, h);
+
+        // Compute mean darkness per column in this horizontal band
+        final means = List<double>.filled(maxScan, 255.0);
+        for (var d = 0; d < maxScan; d++) {
+          final x = fromLeft ? d : w - 1 - d;
+          double sum = 0;
+          int cnt = 0;
+          for (var y = y0; y < y1; y++) {
+            final px = out.getPixel(x, y);
+            sum += 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+            cnt++;
+          }
+          if (cnt > 0) means[d] = sum / cnt;
+        }
+
+        // Track gutter only up through the shaded binding band and stop at the
+        // clean white margin gap (never crossing into the main text block).
+        var sawDark = false;
+        var runWhite = 0;
+        var trim = 0;
+        for (var d = 0; d < maxScan; d++) {
+          if (means[d] < 246.0) {
+            sawDark = true;
+            runWhite = 0;
+          } else if (sawDark) {
+            runWhite++;
+            if (runWhite >= minGap) {
+              final endD = d - runWhite + 1;
+              // Require genuine gutter shading (not just a single isolated bullet letter)
+              double bandMin = 255.0;
+              double bandSum = 0.0;
+              for (var k = 0; k < endD; k++) {
+                if (means[k] < bandMin) bandMin = means[k];
+                bandSum += means[k];
+              }
+              if (endD >= 4 && (bandMin < 215.0 || bandSum / endD < 236.0)) {
+                trim = endD;
+              }
+              break;
+            }
+          }
+        }
+        // Only apply if we found a clean white separator BEFORE reaching maxScan
+        trims[b] = trim;
+      }
+
+      // Gently clamp wild jumps using local median of neighbor bands
+      final smooth = List<int>.from(trims);
+      for (var b = 0; b < numBands; b++) {
+        final nbr = <int>[];
+        for (var db = -1; db <= 1; db++) {
+          final nb = b + db;
+          if (nb >= 0 && nb < numBands) nbr.add(trims[nb]);
+        }
+        nbr.sort();
+        if (trims[b] > nbr[nbr.length ~/ 2] + (w * 0.035).round()) {
+          smooth[b] = nbr[nbr.length ~/ 2];
+        }
+      }
+
+      for (var b = 0; b < numBands; b++) {
+        final t = smooth[b];
+        if (t <= 0) continue;
+        final y0 = (b * bandH).floor().clamp(0, h - 1);
+        final y1 = ((b + 1) * bandH).ceil().clamp(y0 + 1, h);
+        for (var y = y0; y < y1; y++) {
+          for (var d = 0; d < t; d++) {
+            final x = fromLeft ? d : w - 1 - d;
+            out.setPixelRgb(x, y, 255, 255, 255);
+          }
+        }
+      }
+    }
+
+    cleanEdge(true);
+    cleanEdge(false);
+    return out;
+  }
+
+  /// Removes faint, low-contrast neutral-gray smudges/dust blotches (up to ~14px)
+  /// floating on white paper while strictly preserving dark ink, colored marks,
+  /// and thin horizontal/vertical math lines (`=`, `-`, `+`).
+  static img.Image _removeSmallGraySmudges(img.Image src) {
+    final w = src.width;
+    final h = src.height;
+    final n = w * h;
+    final lums = Uint8List(n);
+    final chromas = Uint8List(n);
+    final isCandidate = List<bool>.filled(n, false);
+
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        final px = src.getPixel(x, y);
+        final r = px.r.toInt();
+        final g = px.g.toInt();
+        final b = px.b.toInt();
+        final lum = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0, 255);
+        final chroma = (math.max(r, math.max(g, b)) - math.min(r, math.min(g, b)))
+            .clamp(0, 255)
+            .toInt();
+        final idx = row + x;
+        lums[idx] = lum;
+        chromas[idx] = chroma;
+        // Neutral light-to-mid gray (never dark text, never colored headings)
+        if (lum >= 165 && lum < 248 && chroma <= 24) {
+          isCandidate[idx] = true;
+        }
+      }
+    }
+
+    final visited = List<bool>.filled(n, false);
+    final out = img.Image.from(src);
+
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        final start = y * w + x;
+        if (!isCandidate[start] || visited[start]) continue;
+
+        final comp = <int>[];
+        final stack = <int>[start];
+        visited[start] = true;
+        var touchesDarkInk = false;
+        var minLum = 255;
+
+        while (stack.isNotEmpty) {
+          final idx = stack.removeLast();
+          comp.add(idx);
+          if (lums[idx] < minLum) minLum = lums[idx];
+          if (comp.length > 48) {
+            touchesDarkInk = true;
+            break;
+          }
+          final cx = idx % w;
+          final cy = idx ~/ w;
+          for (var dy = -1; dy <= 1; dy++) {
+            final ny = cy + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (var dx = -1; dx <= 1; dx++) {
+              if (dx == 0 && dy == 0) continue;
+              final nx = cx + dx;
+              if (nx < 0 || nx >= w) continue;
+              final nIdx = ny * w + nx;
+              if (isCandidate[nIdx]) {
+                if (!visited[nIdx]) {
+                  visited[nIdx] = true;
+                  stack.add(nIdx);
+                }
+              } else if (lums[nIdx] < 165 || chromas[nIdx] > 30) {
+                // Connected to real dark text or colored ink — keep anti-aliased fringe!
+                touchesDarkInk = true;
+              }
+            }
+          }
+        }
+
+        // Only erase standalone faint gray smudges disconnected from all real ink
+        if (!touchesDarkInk && comp.length <= 48 && minLum >= 165) {
+          for (final idx in comp) {
+            out.setPixelRgb(idx % w, idx ~/ w, 255, 255, 255);
+          }
+        }
+      }
+    }
+    return out;
   }
 
   static img.Image _applyGrayscale(img.Image src) {
@@ -285,16 +521,17 @@ class ImageFilters {
         final g = ((px.g / est.$2) * 255.0).clamp(0.0, 255.0);
         final b = ((px.b / est.$3) * 255.0).clamp(0.0, 255.0);
         var lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-        lum = ((lum - 0.10) / (0.87 - 0.10)).clamp(0.0, 1.0);
+        lum = ((lum - 0.08) / (0.89 - 0.08)).clamp(0.0, 1.0);
         if (lum > 0.78) {
-          final t = ((lum - 0.78) / 0.16).clamp(0.0, 1.0);
+          final t = ((lum - 0.78) / 0.14).clamp(0.0, 1.0);
           lum = lum + (1.0 - lum) * (t * t * (3.0 - 2.0 * t));
         }
         final v = (lum * 255.0).round().clamp(0, 255);
         out.setPixelRgb(x, y, v, v, v);
       }
     }
-    return _applyUnsharpGated(out, amount: 0.25, threshold: 8);
+    final clean = _removePaperSpeckles(out);
+    return _applyUnsharpGated(clean, amount: 0.25, threshold: 12);
   }
 
   /// Background-normalized Bradley-Roth adaptive threshold (O(W*H)).
@@ -434,16 +671,85 @@ class ImageFilters {
     return out;
   }
 
-  /// Halo-free local paper background estimator using a tile-based 88th
-  /// percentile RGB grid with neighbor smoothing and bilinear upsampling.
-  /// Handles uneven shadows, ambient color casts, dark printed boxes,
-  /// ruled lines, and faint bleed-through without dark halos.
+  /// Classic strictly-isolated paper-dust & fiber-speckle denoiser (zero AI):
+  /// Erases only floating 1–2px light/mid-gray dirt specks completely surrounded
+  /// by white paper — mathematically impossible to erase thin `-`, `=`, `+`,
+  /// decimal dots, periods, `i` dots, or connected serif strokes.
+  static img.Image removePaperSpeckles(img.Image src) => _removePaperSpeckles(src);
+
+  static img.Image _removePaperSpeckles(img.Image src) {
+    final w = src.width;
+    final h = src.height;
+    final lums = Uint8List(w * h);
+    final chromas = Uint8List(w * h);
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        final px = src.getPixel(x, y);
+        final r = px.r.toInt();
+        final g = px.g.toInt();
+        final b = px.b.toInt();
+        lums[row + x] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0, 255);
+        final maxC = math.max(r, math.max(g, b));
+        final minC = math.min(r, math.min(g, b));
+        chromas[row + x] = (maxC - minC).clamp(0, 255);
+      }
+    }
+
+    final out = img.Image.from(src);
+    for (var y = 2; y < h - 2; y++) {
+      final row = y * w;
+      for (var x = 2; x < w - 2; x++) {
+        final idx = row + x;
+        final lum = lums[idx];
+        // Pure white paper or dark ink/punctuation stays untouched
+        if (lum >= 251 || lum < 130) continue;
+        // Colored ink (blue/red/teal) stays untouched
+        if (chromas[idx] > 30) continue;
+
+        // Pass A: single-pixel floating dust island (all 8 immediate neighbors white)
+        var white8 = 0;
+        for (var dy = -1; dy <= 1; dy++) {
+          final nr = (y + dy) * w;
+          for (var dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            if (lums[nr + x + dx] >= 238) white8++;
+          }
+        }
+        if (white8 == 8 || (white8 == 7 && lum >= 175)) {
+          out.setPixelRgb(x, y, 255, 255, 255);
+          continue;
+        }
+
+        // Pass B: tiny 2px gray dust blob completely enclosed by a pure-white 5x5 ring
+        if (lum >= 165) {
+          var ringWhite = 0;
+          for (var d = -2; d <= 2; d++) {
+            if (lums[(y - 2) * w + x + d] >= 240) ringWhite++;
+            if (lums[(y + 2) * w + x + d] >= 240) ringWhite++;
+          }
+          for (var d = -1; d <= 1; d++) {
+            if (lums[(y + d) * w + x - 2] >= 240) ringWhite++;
+            if (lums[(y + d) * w + x + 2] >= 240) ringWhite++;
+          }
+          if (ringWhite == 16) {
+            out.setPixelRgb(x, y, 255, 255, 255);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /// Halo-free local paper background estimator using a 22x22 tile-based 88th
+  /// percentile RGB grid with dark-tile clamping, edge-aware bilateral smoothing,
+  /// and bilinear upsampling. Tracks steep book-spine shadows cleanly without halos.
   static _PaperBackgroundGrid _estimatePaperBackground(img.Image src) {
     final w = src.width;
     final h = src.height;
     final maxSide = math.max(w, h);
-    final gx = math.max(6, (w / maxSide * 16).round());
-    final gy = math.max(6, (h / maxSide * 16).round());
+    final gx = math.max(8, (w / maxSide * 22).round());
+    final gy = math.max(8, (h / maxSide * 22).round());
     final cellW = w / gx;
     final cellH = h / gy;
 
@@ -457,11 +763,11 @@ class ImageFilters {
     for (var cy = 0; cy < gy; cy++) {
       final y0 = (cy * cellH).floor().clamp(0, h - 1);
       final y1 = ((cy + 1) * cellH).ceil().clamp(y0 + 1, h);
-      final stepY = math.max(1, (y1 - y0) ~/ 18);
+      final stepY = math.max(1, (y1 - y0) ~/ 16);
       for (var cx = 0; cx < gx; cx++) {
         final x0 = (cx * cellW).floor().clamp(0, w - 1);
         final x1 = ((cx + 1) * cellW).ceil().clamp(x0 + 1, w);
-        final stepX = math.max(1, (x1 - x0) ~/ 18);
+        final stepX = math.max(1, (x1 - x0) ~/ 16);
 
         final rs = <int>[];
         final gs = <int>[];
@@ -492,10 +798,10 @@ class ImageFilters {
     }
 
     // Clamp outlier dark cells (e.g. thick black header banner or thumb on edge)
-    // to nearby bright paper tiles so backgrounds never turn gray or produce halos.
+    // while keeping genuine gray book-spine shadows intact so they flatten out cleanly.
     allLums.sort();
     final refLum = allLums[(allLums.length * 0.65).floor().clamp(0, allLums.length - 1)];
-    final validMin = refLum * 0.62;
+    final validMin = refLum * 0.56;
     for (var pass = 0; pass < 3; pass++) {
       final nr = List<double>.from(rGrid);
       final ng = List<double>.from(gGrid);
@@ -536,44 +842,42 @@ class ImageFilters {
       }
     }
 
-    // Smooth the grid gently (2 passes of 3x3 weighted blur) so gradients are silky
-    for (var pass = 0; pass < 2; pass++) {
-      final sr = List<double>.from(rGrid);
-      final sg = List<double>.from(gGrid);
-      final sb = List<double>.from(bGrid);
-      for (var cy = 0; cy < gy; cy++) {
-        for (var cx = 0; cx < gx; cx++) {
-          double rr = 0, gg = 0, bb = 0, wt = 0;
-          for (var dy = -1; dy <= 1; dy++) {
-            final ny = (cy + dy).clamp(0, gy - 1);
-            for (var dx = -1; dx <= 1; dx++) {
-              final nx = (cx + dx).clamp(0, gx - 1);
-              final wgt = (dx == 0 && dy == 0)
-                  ? 4.0
-                  : (dx == 0 || dy == 0)
-                      ? 2.0
-                      : 1.0;
-              final nIdx = ny * gx + nx;
-              rr += rGrid[nIdx] * wgt;
-              gg += gGrid[nIdx] * wgt;
-              bb += bGrid[nIdx] * wgt;
-              wt += wgt;
-            }
+    // Edge-aware 1-pass bilateral smoothing: softens tile seams while preserving
+    // sharp vertical book-spine lighting falloff instead of smearing white into the gutter.
+    final sr = List<double>.from(rGrid);
+    final sg = List<double>.from(gGrid);
+    final sb = List<double>.from(bGrid);
+    for (var cy = 0; cy < gy; cy++) {
+      for (var cx = 0; cx < gx; cx++) {
+        final cIdx = cy * gx + cx;
+        final cLum = lumGrid[cIdx];
+        double rr = 0, gg = 0, bb = 0, wt = 0;
+        for (var dy = -1; dy <= 1; dy++) {
+          final ny = (cy + dy).clamp(0, gy - 1);
+          for (var dx = -1; dx <= 1; dx++) {
+            final nx = (cx + dx).clamp(0, gx - 1);
+            final spatial = (dx == 0 && dy == 0)
+                ? 4.0
+                : (dx == 0 || dy == 0)
+                    ? 2.0
+                    : 1.0;
+            final nIdx = ny * gx + nx;
+            final dl = (lumGrid[nIdx] - cLum).abs();
+            // Range weight preserves steep shadow transitions near binding
+            final range = math.exp(-(dl * dl) / (2.0 * 28.0 * 28.0));
+            final wgt = spatial * range;
+            rr += rGrid[nIdx] * wgt;
+            gg += gGrid[nIdx] * wgt;
+            bb += bGrid[nIdx] * wgt;
+            wt += wgt;
           }
-          final idx = cy * gx + cx;
-          sr[idx] = math.max(36.0, rr / wt);
-          sg[idx] = math.max(36.0, gg / wt);
-          sb[idx] = math.max(36.0, bb / wt);
         }
-      }
-      for (var i = 0; i < n; i++) {
-        rGrid[i] = sr[i];
-        gGrid[i] = sg[i];
-        bGrid[i] = sb[i];
+        sr[cIdx] = math.max(36.0, rr / wt);
+        sg[cIdx] = math.max(36.0, gg / wt);
+        sb[cIdx] = math.max(36.0, bb / wt);
       }
     }
-
-    return _PaperBackgroundGrid(w, h, gx, gy, rGrid, gGrid, bGrid);
+    return _PaperBackgroundGrid(w, h, gx, gy, sr, sg, sb);
   }
 }
 

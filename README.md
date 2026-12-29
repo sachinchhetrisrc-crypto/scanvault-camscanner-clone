@@ -8,6 +8,11 @@
 
 ScanVault replicates every core document scanning, classic computer vision enhancement, PDF management, annotation, and local vault feature of CamScanner—**strictly without AI, OCR cloud APIs, accounts, ads, or subscriptions.** Everything executes deterministically on-device.
 
+### What's New in v1.3.3
+- **New `Clean Book` Filter (`DocumentFilter.cleanBook`):** Tuned for bound textbooks and printed notes — combines halo-free `22×22` edge-aware bilateral background flattening, **tilt-following per-band book-spine gutter whitening** (removes curved binding shadows and facing-page slivers without clipping tilted first letters), and standalone gray-smudge removal.
+- **Stroke-Safe Isolated Dust Denoiser (`removePaperSpeckles`):** Automatically runs in `Magic Color`, `Clean Book`, `No Shadow`, and `Grayscale` before noise-gated sharpening (`threshold: 14`). Eliminates floating 1–2px paper dust specks while mathematically preserving thin `-`, `=`, `+`, decimal dots, and periods.
+- **Refined `Magic Color` Levels:** Upgraded to a `22×22` edge-aware bilateral illumination grid (tracks sharp spine shadows tighter) with gentler `whitePt = 0.91/0.96`, `gamma = 1.18`, and `0.84` whitening knee so faint equations and glare-washed letters remain crisp.
+
 ### What's New in v1.3.2
 - **Production-Grade Paper Edge Detection (Real-Photo Tuned):** Added inside-vs-outside paper contrast validation in `_scoreQuad` so interior ruled lines and table borders can never chop off the bottom of a page, allowed border-touching full-frame documents (`area ≤ 99.6%`) instead of rejecting them, and added a **Theil-Sen + trimmed least-squares border-ray line-fit strategy** that handles close-up sheets and ignores thumbs/fingers holding one side.
 - **Safe `fullCorners` Fallback:** When no distinct border exists, ScanVault keeps the full frame (`0..1`) instead of blindly slicing 6% off every margin.

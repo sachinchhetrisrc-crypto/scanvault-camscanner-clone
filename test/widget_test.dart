@@ -489,5 +489,45 @@ void main() {
       final blueInk = enhanced.getPixel(100, 223);
       expect(blueInk.b - blueInk.r, greaterThan(60));
     });
+
+    test('removePaperSpeckles erases floating dust while preserving thin minus/equals bars', () {
+      final canvas = img.Image(width: 80, height: 80);
+      img.fill(canvas, color: img.ColorRgb8(255, 255, 255));
+      // Floating isolated gray dust specks
+      canvas.setPixelRgb(15, 15, 185, 185, 185);
+      canvas.setPixelRgb(60, 25, 195, 195, 195);
+      // Thin 1px horizontal equals sign (=) in mid-gray
+      for (var x = 20; x <= 45; x++) {
+        canvas.setPixelRgb(x, 50, 140, 140, 140);
+        canvas.setPixelRgb(x, 55, 140, 140, 140);
+      }
+
+      final cleaned = ImageFilters.removePaperSpeckles(canvas);
+      // Isolated dust specks removed
+      expect(cleaned.getPixel(15, 15).r, 255);
+      expect(cleaned.getPixel(60, 25).r, 255);
+      // Thin equals sign 100% preserved
+      expect(cleaned.getPixel(32, 50).r, 140);
+      expect(cleaned.getPixel(32, 55).r, 140);
+    });
+
+    test('cleanMarginsAndDust removes left book-spine gutter without clipping body text', () {
+      const w = 300, h = 400;
+      final canvas = img.Image(width: w, height: h);
+      img.fill(canvas, color: img.ColorRgb8(255, 255, 255));
+      // Continuous shaded left book-spine gutter (x = 0..28)
+      img.fillRect(canvas, x1: 0, y1: 0, x2: 28, y2: h - 1, color: img.ColorRgb8(165, 170, 185));
+      // Clean white margin gap (x = 29..49)
+      // Body text block starting at x = 55
+      for (var y = 60; y < 340; y += 30) {
+        img.fillRect(canvas, x1: 55, y1: y, x2: 250, y2: y + 8, color: img.ColorRgb8(25, 25, 28));
+      }
+
+      final cleaned = ImageFilters.cleanMarginsAndDust(canvas);
+      // Left gutter whitened cleanly
+      expect(cleaned.getPixel(12, 200).r, 255);
+      // Body text untouched
+      expect(cleaned.getPixel(65, 64).r, lessThan(40));
+    });
   });
 }
