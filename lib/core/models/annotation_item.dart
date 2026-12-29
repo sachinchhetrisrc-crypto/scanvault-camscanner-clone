@@ -7,6 +7,7 @@ enum AnnotationType {
   mosaic,
   solidRedact,
   text,
+  stamp,
   signature,
 }
 

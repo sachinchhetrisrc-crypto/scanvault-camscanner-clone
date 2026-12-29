@@ -73,10 +73,51 @@ class FoldersNotifier extends AsyncNotifier<List<Folder>> {
 final foldersProvider =
     AsyncNotifierProvider<FoldersNotifier, List<Folder>>(FoldersNotifier.new);
 
+class AutoEmptyTrashNotifier extends Notifier<int> {
+  static const _prefKey = 'auto_empty_trash_days'; // 0 = never
+
+  @override
+  int build() {
+    _load();
+    return 0;
+  }
+
+  Future<void> _load() async {
+    final prefs = await SharedPreferences.getInstance();
+    state = prefs.getInt(_prefKey) ?? 0;
+  }
+
+  Future<void> setDays(int days) async {
+    state = days;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_prefKey, days);
+  }
+}
+
+final autoEmptyTrashDaysProvider =
+    NotifierProvider<AutoEmptyTrashNotifier, int>(AutoEmptyTrashNotifier.new);
+
 class DocumentsNotifier extends AsyncNotifier<List<ScanDocument>> {
   @override
   Future<List<ScanDocument>> build() async {
-    return DatabaseHelper.instance.getAllDocuments(includePages: true);
+    final prefs = await SharedPreferences.getInstance();
+    final retentionDays = prefs.getInt('auto_empty_trash_days') ?? 0;
+    final docs = await DatabaseHelper.instance.getAllDocuments(includePages: true);
+
+    if (retentionDays > 0) {
+      final cutoff = DateTime.now().subtract(Duration(days: retentionDays));
+      var purged = false;
+      for (final d in docs) {
+        if (d.isTrashed && d.trashedAt != null && d.trashedAt!.isBefore(cutoff)) {
+          await DatabaseHelper.instance.permanentlyDeleteDocument(d.id);
+          purged = true;
+        }
+      }
+      if (purged) {
+        return DatabaseHelper.instance.getAllDocuments(includePages: true);
+      }
+    }
+    return docs;
   }
 
   Future<void> refresh() async {

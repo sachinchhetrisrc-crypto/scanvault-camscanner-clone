@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
@@ -15,6 +16,7 @@ enum MarkupTool {
   mosaic('Mosaic', Icons.blur_on_rounded),
   solidRedact('Blackout', Icons.rectangle_rounded),
   text('Text', Icons.text_fields_rounded),
+  stamp('Stamp', Icons.approval_rounded),
   signature('Sign', Icons.draw_rounded);
 
   const MarkupTool(this.label, this.icon);
@@ -139,6 +141,11 @@ class _AnnotationEditorScreenState extends State<AnnotationEditorScreen> {
       return;
     }
 
+    if (tool == MarkupTool.stamp) {
+      await _addStampDialog();
+      return;
+    }
+
     setState(() {
       _tool = tool;
       _selectedItemId = null;
@@ -152,6 +159,86 @@ class _AnnotationEditorScreenState extends State<AnnotationEditorScreen> {
         _strokeWidth = 0.008;
       }
     });
+  }
+
+  Future<void> _addStampDialog() async {
+    final today = DateFormat('dd MMM yyyy').format(DateTime.now()).toUpperCase();
+    final presets = <({String text, int color})>[
+      (text: 'PAID', color: 0xFF2E7D32),
+      (text: 'APPROVED', color: 0xFF00897B),
+      (text: 'CONFIDENTIAL', color: 0xFFC62828),
+      (text: 'COPY', color: 0xFF1565C0),
+      (text: 'RECEIVED', color: 0xFF6A1B9A),
+      (text: 'DRAFT', color: 0xFFEF6C00),
+      (text: 'URGENT', color: 0xFFD50000),
+      (text: today, color: 0xFF263238),
+    ];
+
+    final chosen = await showModalBottomSheet<({String text, int color})>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Add Status / Date Stamp',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: presets.map((p) {
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => Navigator.of(ctx).pop(p),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: Color(p.color), width: 2.2),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        p.text,
+                        style: TextStyle(
+                          color: Color(p.color),
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 1.2,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (chosen != null && mounted) {
+      _pushUndoSnapshot();
+      final item = AnnotationItem(
+        id: const Uuid().v4(),
+        type: AnnotationType.stamp,
+        text: chosen.text,
+        colorValue: chosen.color,
+        fontSize: 0.045,
+        position: const Offset(0.5, 0.25),
+        rotation: -0.22,
+      );
+      setState(() {
+        _items.add(item);
+        _selectedItemId = item.id;
+        _tool = MarkupTool.stamp;
+      });
+    }
   }
 
   Future<void> _addTextDialog() async {
@@ -353,11 +440,12 @@ class _AnnotationEditorScreenState extends State<AnnotationEditorScreen> {
                                 ),
                               ),
                             ),
-                            // Draggable Text & Signature items
+                            // Draggable Text, Stamp & Signature items
                             ..._items
                                 .where(
                                   (e) =>
                                       e.type == AnnotationType.text ||
+                                      e.type == AnnotationType.stamp ||
                                       e.type == AnnotationType.signature,
                                 )
                                 .map((item) {
@@ -400,28 +488,68 @@ class _AnnotationEditorScreenState extends State<AnnotationEditorScreen> {
                                               borderRadius: BorderRadius.circular(8),
                                             )
                                           : null,
-                                      child: item.type == AnnotationType.text
-                                          ? Text(
-                                              item.text ?? '',
-                                              style: TextStyle(
-                                                color: Color(item.colorValue),
-                                                fontSize: item.fontSize *
-                                                    math.min(
-                                                      size.width,
-                                                      size.height,
-                                                    ),
-                                                fontWeight: FontWeight.w700,
+                                      child: item.type == AnnotationType.stamp
+                                          ? Container(
+                                              padding: EdgeInsets.symmetric(
+                                                horizontal: item.fontSize *
+                                                    math.min(size.width, size.height) *
+                                                    0.55,
+                                                vertical: item.fontSize *
+                                                    math.min(size.width, size.height) *
+                                                    0.28,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                border: Border.all(
+                                                  color: Color(item.colorValue),
+                                                  width: math.max(
+                                                    2.0,
+                                                    item.fontSize *
+                                                        math.min(size.width, size.height) *
+                                                        0.11,
+                                                  ),
+                                                ),
+                                                borderRadius: BorderRadius.circular(
+                                                  item.fontSize *
+                                                      math.min(size.width, size.height) *
+                                                      0.18,
+                                                ),
+                                              ),
+                                              child: Text(
+                                                item.text ?? '',
+                                                style: TextStyle(
+                                                  color: Color(item.colorValue),
+                                                  fontSize: item.fontSize *
+                                                      math.min(
+                                                        size.width,
+                                                        size.height,
+                                                      ),
+                                                  fontWeight: FontWeight.w900,
+                                                  letterSpacing: 1.4,
+                                                ),
                                               ),
                                             )
-                                          : (item.signaturePath != null &&
-                                                  File(item.signaturePath!)
-                                                      .existsSync())
-                                              ? Image.file(
-                                                  File(item.signaturePath!),
-                                                  width: item.scale * size.width,
-                                                  fit: BoxFit.contain,
+                                          : item.type == AnnotationType.text
+                                              ? Text(
+                                                  item.text ?? '',
+                                                  style: TextStyle(
+                                                    color: Color(item.colorValue),
+                                                    fontSize: item.fontSize *
+                                                        math.min(
+                                                          size.width,
+                                                          size.height,
+                                                        ),
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
                                                 )
-                                              : const Icon(Icons.draw_rounded),
+                                              : (item.signaturePath != null &&
+                                                      File(item.signaturePath!)
+                                                          .existsSync())
+                                                  ? Image.file(
+                                                      File(item.signaturePath!),
+                                                      width: item.scale * size.width,
+                                                      fit: BoxFit.contain,
+                                                    )
+                                                  : const Icon(Icons.draw_rounded),
                                     ),
                                   ),
                                 ),

@@ -147,6 +147,8 @@ class AnnotationBaker {
           _drawStroke(canvas, item, w, h);
         case AnnotationType.text:
           _drawTextItem(canvas, item, w, h);
+        case AnnotationType.stamp:
+          _drawStampItem(canvas, item, w, h);
         case AnnotationType.signature:
           final sigImg = sigImages[item.signaturePath];
           if (sigImg != null) {
@@ -186,6 +188,54 @@ class AnnotationBaker {
       width: rendered.width,
       height: rendered.height,
     );
+  }
+
+  static void _drawStampItem(
+    Canvas canvas,
+    AnnotationItem item,
+    double w,
+    double h,
+  ) {
+    final text = (item.text ?? '').trim();
+    if (text.isEmpty) return;
+    final minDim = math.min(w, h);
+    final fontSize = item.fontSize * minDim;
+    final color = Color(item.colorValue).withValues(alpha: item.opacity);
+
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: color,
+          fontSize: fontSize,
+          fontWeight: FontWeight.w900,
+          letterSpacing: fontSize * 0.12,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: w * 0.85);
+
+    final padH = fontSize * 0.55;
+    final padV = fontSize * 0.28;
+    final boxRect = Rect.fromCenter(
+      center: Offset.zero,
+      width: tp.width + padH * 2,
+      height: tp.height + padV * 2,
+    );
+    final rrect = RRect.fromRectAndRadius(boxRect, Radius.circular(fontSize * 0.18));
+
+    canvas.save();
+    canvas.translate(item.position.dx * w, item.position.dy * h);
+    canvas.rotate(item.rotation);
+    canvas.drawRRect(
+      rrect,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = math.max(2.0, fontSize * 0.11),
+    );
+    tp.paint(canvas, Offset(-tp.width / 2, -tp.height / 2));
+    canvas.restore();
   }
 
   static void _drawSolidRedact(

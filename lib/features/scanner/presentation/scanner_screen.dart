@@ -9,10 +9,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../../core/image_processing/cv_engine.dart';
+import '../../../core/image_processing/image_filters.dart';
 import '../../../core/image_processing/stitch_service.dart';
 import '../../../core/models/scan_document.dart';
 import '../../../core/models/scan_page.dart';
 import '../../../core/providers/app_providers.dart';
+import '../../../core/storage/file_storage_service.dart';
+import '../../editor/presentation/crop_screen.dart';
 import '../../editor/presentation/document_detail_screen.dart';
 import '../services/import_service.dart';
 import 'book_split_preview.dart';
@@ -187,7 +190,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
   void _onPreviewFrame(CameraImage image) {
     if (!mounted || _busy || !_supportsLiveOverlay || _detectingFrame) return;
     final now = DateTime.now();
-    if (now.difference(_lastDetectAt).inMilliseconds < 400) return;
+    if (now.difference(_lastDetectAt).inMilliseconds < 240) return;
     _lastDetectAt = now;
     _detectingFrame = true;
 
@@ -214,8 +217,11 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
       if (!mounted) return;
       bool shouldAutoCapture = false;
       setState(() {
-        _liveCorners = corners;
         if (corners != null) {
+          final smoothed = _liveCorners != null
+              ? CvEngine.smoothCorners(_liveCorners!, corners, alpha: 0.45)
+              : corners;
+          _liveCorners = smoothed;
           if (_lastStableCorners != null &&
               CvEngine.cornersAreClose(_lastStableCorners!, corners)) {
             _stableFrames++;
@@ -228,6 +234,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
             _stableFrames = 0;
           }
         } else {
+          _liveCorners = null;
           _lastStableCorners = null;
           _stableFrames = 0;
         }
@@ -350,7 +357,27 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
   Future<void> _handleCapturedBytes(Uint8List bytes) async {
     switch (_mode) {
       case ScanMode.single:
-        await _saveAndOpen([bytes], autoDetect: true);
+        // CamScanner-style flow: auto-find document edges -> show draggable
+        // 4-corner CropScreen with loupe -> warp & enhance on confirm.
+        final detected = await ImageFilters.detectCornersInIsolate(bytes);
+        final tempPath = await FileStorageService.instance
+            .saveExportFile('_tmp_crop_${DateTime.now().millisecondsSinceEpoch}.jpg', bytes);
+        if (!mounted) return;
+        final confirmedCorners = await Navigator.of(context).push<List<Offset>>(
+          MaterialPageRoute(
+            builder: (_) => CropScreen(
+              originalPath: tempPath,
+              initialCorners: detected,
+            ),
+          ),
+        );
+        await FileStorageService.instance.deleteIfExists(tempPath);
+        if (confirmedCorners == null) return;
+        await _saveAndOpen(
+          [bytes],
+          autoDetect: false,
+          customCornersList: [confirmedCorners],
+        );
       case ScanMode.batch:
         setState(() => _batchCaptures.add(bytes));
       case ScanMode.idCard:
@@ -428,6 +455,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
     List<Uint8List> images, {
     String titlePrefix = 'Scan',
     bool autoDetect = true,
+    List<List<Offset>?>? customCornersList,
     DocumentFilter filter = DocumentFilter.magicColor,
   }) async {
     ScanDocument doc;
@@ -437,6 +465,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
         imagesBytes: images,
         filter: filter,
         autoDetectCorners: autoDetect,
+        customCornersList: customCornersList,
       );
       await ref.read(documentsProvider.notifier).refresh();
       if (!mounted) return;
@@ -451,6 +480,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
       isLocked: widget.isLocked,
       filter: filter,
       autoDetectCorners: autoDetect,
+      customCornersList: customCornersList,
     );
     await ref.read(documentsProvider.notifier).refresh();
     if (!mounted) return;
@@ -574,36 +604,48 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
                       ),
                     )
                   else if (initialized)
-                    Center(child: CameraPreview(ctrl))
+                    Center(
+                      child: AspectRatio(
+                        aspectRatio: ctrl.value.aspectRatio > 1
+                            ? 1.0 / ctrl.value.aspectRatio
+                            : ctrl.value.aspectRatio,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            CameraPreview(ctrl),
+                            // 3x3 alignment grid
+                            if (_showGrid)
+                              const IgnorePointer(
+                                child: CustomPaint(painter: _GridPainter()),
+                              ),
+                            // Mode-specific guide overlays
+                            if (_mode == ScanMode.idCard)
+                              IgnorePointer(
+                                child: _IdCardOverlay(
+                                  capturingBack: _idFrontBytes != null,
+                                ),
+                              ),
+                            if (_mode == ScanMode.book)
+                              const IgnorePointer(child: _BookOverlay()),
+                            // Live classic CV document boundary overlay
+                            if (_supportsLiveOverlay && _liveCorners != null)
+                              IgnorePointer(
+                                child: CustomPaint(
+                                  painter: _LiveEdgeOverlayPainter(
+                                    corners: _liveCorners!,
+                                    stabilityRatio:
+                                        (_stableFrames / _stableFramesRequired)
+                                            .clamp(0.0, 1.0),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    )
                   else
                     const Center(
                       child: CircularProgressIndicator(color: Colors.tealAccent),
-                    ),
-
-                  // 3x3 alignment grid
-                  if (_showGrid && initialized)
-                    const IgnorePointer(child: CustomPaint(painter: _GridPainter())),
-
-                  // Mode-specific guide overlays
-                  if (_mode == ScanMode.idCard)
-                    IgnorePointer(
-                      child: _IdCardOverlay(capturingBack: _idFrontBytes != null),
-                    ),
-                  if (_mode == ScanMode.book)
-                    const IgnorePointer(child: _BookOverlay()),
-
-                  // Live classic CV document boundary overlay
-                  if (_supportsLiveOverlay &&
-                      initialized &&
-                      _liveCorners != null)
-                    IgnorePointer(
-                      child: CustomPaint(
-                        painter: _LiveEdgeOverlayPainter(
-                          corners: _liveCorners!,
-                          stabilityRatio:
-                              (_stableFrames / _stableFramesRequired).clamp(0.0, 1.0),
-                        ),
-                      ),
                     ),
 
                   // Auto shutter / edge lock status badge

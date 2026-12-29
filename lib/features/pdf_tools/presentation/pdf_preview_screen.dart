@@ -11,12 +11,18 @@ class PdfPreviewScreen extends StatelessWidget {
     this.quality = ExportQuality.high,
     this.targetMaxBytes,
     this.password,
+    this.author,
+    this.subject,
+    this.keywords,
   });
 
   final ScanDocument document;
   final ExportQuality quality;
   final int? targetMaxBytes;
   final String? password;
+  final String? author;
+  final String? subject;
+  final String? keywords;
 
   @override
   Widget build(BuildContext context) {
@@ -41,6 +47,9 @@ class PdfPreviewScreen extends StatelessWidget {
               document,
               maxBytes: targetMaxBytes!,
               password: password,
+              author: author,
+              subject: subject,
+              keywords: keywords,
             );
             return res.bytes;
           }
@@ -48,6 +57,9 @@ class PdfPreviewScreen extends StatelessWidget {
             document,
             quality: quality,
             password: password,
+            author: author,
+            subject: subject,
+            keywords: keywords,
           );
         },
       ),

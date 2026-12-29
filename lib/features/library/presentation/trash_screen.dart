@@ -12,6 +12,7 @@ class TrashScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final retentionDays = ref.watch(autoEmptyTrashDaysProvider);
     final trashed = (ref.watch(documentsProvider).value ?? const [])
         .where((d) => d.isTrashed)
         .toList();
@@ -69,6 +70,12 @@ class TrashScreen extends ConsumerWidget {
               itemBuilder: (_, i) {
                 final doc = trashed[i];
                 final cover = doc.coverPath;
+                String expiryNote = '';
+                if (retentionDays > 0 && doc.trashedAt != null) {
+                  final age = DateTime.now().difference(doc.trashedAt!).inDays;
+                  final left = (retentionDays - age).clamp(0, retentionDays);
+                  expiryNote = ' • Auto-deletes in ${left}d';
+                }
                 return Card(
                   margin: const EdgeInsets.only(bottom: 10),
                   child: ListTile(
@@ -87,7 +94,7 @@ class TrashScreen extends ConsumerWidget {
                     ),
                     title: Text(doc.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                     subtitle: Text(
-                      'Deleted ${doc.trashedAt != null ? DateFormat.yMMMd().format(doc.trashedAt!) : ''} • ${FileStorageService.instance.formatBytes(doc.sizeBytes)}',
+                      'Deleted ${doc.trashedAt != null ? DateFormat.yMMMd().format(doc.trashedAt!) : ''} • ${FileStorageService.instance.formatBytes(doc.sizeBytes)}$expiryNote',
                     ),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,

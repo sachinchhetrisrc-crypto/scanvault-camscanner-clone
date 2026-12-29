@@ -2,9 +2,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/models/scan_document.dart';
+import '../../../core/models/scan_page.dart';
 import '../../../core/providers/app_providers.dart';
 import '../../editor/presentation/document_detail_screen.dart';
 import '../../editor/presentation/signature_pad_screen.dart';
+import '../../editor/services/template_page_service.dart';
 import '../../scanner/presentation/qr_generator_screen.dart';
 import '../../scanner/presentation/qr_scanner_screen.dart';
 import '../../scanner/presentation/scanner_screen.dart';
@@ -167,6 +169,56 @@ class PdfToolsScreen extends ConsumerWidget {
         onTap: () async {
           final doc = await ImportService.importFromGallery();
           if (doc != null) {
+            await ref.read(documentsProvider.notifier).refresh();
+            if (context.mounted) {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => DocumentDetailScreen(documentId: doc.id),
+                ),
+              );
+            }
+          }
+        },
+      ),
+      _ToolCardData(
+        title: 'Note Templates',
+        subtitle: 'Blank, Ruled, Grid & Dotted A4',
+        icon: Icons.note_add_rounded,
+        color: const Color(0xFF00838F),
+        onTap: () async {
+          final tpl = await showModalBottomSheet<NoteTemplate>(
+            context: context,
+            builder: (tCtx) => SafeArea(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.all(14),
+                    child: Text(
+                      'New Printable Note Page',
+                      style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  ...NoteTemplate.values.map(
+                    (t) => ListTile(
+                      leading: const Icon(Icons.description_outlined),
+                      title: Text(t.label),
+                      subtitle: Text(t.description),
+                      onTap: () => Navigator.of(tCtx).pop(t),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+          if (tpl != null) {
+            final bytes = await TemplatePageService.generatePageBytes(tpl);
+            final doc = await ImportService.createDocumentFromImages(
+              imagesBytes: [bytes],
+              title: ImportService.generateDefaultTitle(prefix: '${tpl.label} Note'),
+              filter: DocumentFilter.original,
+              autoDetectCorners: false,
+            );
             await ref.read(documentsProvider.notifier).refresh();
             if (context.mounted) {
               Navigator.of(context).push(

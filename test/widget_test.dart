@@ -8,8 +8,10 @@ import 'package:scanvault/core/image_processing/cv_engine.dart';
 import 'package:scanvault/core/image_processing/image_filters.dart';
 import 'package:scanvault/core/image_processing/stitch_service.dart';
 import 'package:scanvault/core/models/annotation_item.dart';
+import 'package:scanvault/core/models/page_setup.dart';
 import 'package:scanvault/core/models/scan_document.dart';
 import 'package:scanvault/core/models/scan_page.dart';
+import 'package:scanvault/features/editor/services/template_page_service.dart';
 import 'package:scanvault/features/pdf_tools/services/pdf_encryption.dart';
 import 'package:scanvault/features/pdf_tools/services/pdf_export_service.dart';
 import 'package:scanvault/features/security/services/backup_crypto.dart';
@@ -222,6 +224,72 @@ void main() {
         () => BackupCrypto.decrypt(encrypted, 'wrong-password'),
         throwsA(isA<WrongBackupPasswordException>()),
       );
+    });
+  });
+
+  group('v1.3.0 Features', () {
+    test('smoothCorners interpolates EMA between previous and next quads', () {
+      final smoothed = CvEngine.smoothCorners(
+        const [Offset(0, 0), Offset(1, 0), Offset(1, 1), Offset(0, 1)],
+        const [Offset(0.2, 0.2), Offset(0.8, 0.2), Offset(0.8, 0.8), Offset(0.2, 0.8)],
+        alpha: 0.5,
+      );
+      expect(smoothed[0].dx, closeTo(0.1, 1e-6));
+      expect(smoothed[0].dy, closeTo(0.1, 1e-6));
+      expect(smoothed[2].dx, closeTo(0.9, 1e-6));
+    });
+
+    test('serializes stamp annotation round-trip', () {
+      const stamp = AnnotationItem(
+        id: 'st1',
+        type: AnnotationType.stamp,
+        text: 'APPROVED',
+        colorValue: 0xFF00897B,
+        position: Offset(0.5, 0.3),
+        rotation: -0.2,
+      );
+      final decoded = AnnotationItem.decodeList(AnnotationItem.encodeList([stamp]));
+      expect(decoded.first.type, AnnotationType.stamp);
+      expect(decoded.first.text, 'APPROVED');
+      expect(decoded.first.colorValue, 0xFF00897B);
+    });
+
+    test('generates printable A4 ruled and dotted note template pages', () async {
+      final ruled = await TemplatePageService.generatePageBytes(NoteTemplate.ruled);
+      final imgRuled = img.decodeImage(ruled)!;
+      expect(imgRuled.width, 1240);
+      expect(imgRuled.height, 1754);
+
+      final dotted = await TemplatePageService.generatePageBytes(NoteTemplate.dotted);
+      final imgDotted = img.decodeImage(dotted)!;
+      expect(imgDotted.width, 1240);
+    });
+
+    test('exports 4-up PDF sheet with cut guides and custom metadata', () async {
+      final now = DateTime.now();
+      final doc = ScanDocument(
+        id: 'nup1',
+        title: 'N-Up Test',
+        pageSetup: const PageSetup(
+          pagesPerSheet: PagesPerSheet.four,
+          showCutGuides: true,
+          showPageNumbers: true,
+        ),
+        createdAt: now,
+        updatedAt: now,
+      );
+      final page = _makeSyntheticDocumentPng();
+      final pdfBytes = await PdfExportService.generatePdfBytes(
+        doc,
+        author: 'ScanVault QA',
+        subject: '4-Up Sheet Verification',
+        keywords: 'offline,nup,test',
+        rawPageImages: [page, page, page, page],
+      );
+      expect(pdfBytes, isNotEmpty);
+      final raw = latin1.decode(pdfBytes);
+      expect(raw.contains('ScanVault QA'), isTrue);
+      expect(raw.contains('4-Up Sheet Verification'), isTrue);
     });
   });
 }

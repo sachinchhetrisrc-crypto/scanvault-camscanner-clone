@@ -52,20 +52,26 @@ class PdfExportService {
 
   /// Generates a multi-page PDF byte buffer from a [ScanDocument] honoring
   /// its [PageSetup] (A4/Letter/Legal/Business Card/Auto-Fit, orientation,
-  /// margins, page numbering), selectable [ExportQuality], and optional
-  /// password encryption.
+  /// margins, page numbering, 1/2/4/6-up N-Up layout, cut guides), selectable
+  /// [ExportQuality], optional PDF metadata, and optional password encryption.
   static Future<Uint8List> generatePdfBytes(
     ScanDocument document, {
     ExportQuality quality = ExportQuality.high,
     int? maxDimOverride,
     int? jpegQualityOverride,
     String? password,
+    String? author,
+    String? subject,
+    String? keywords,
     List<ScanPage>? customPages,
     List<Uint8List>? rawPageImages,
   }) async {
     final setup = document.pageSetup;
     final pdf = pw.Document(
       title: document.title,
+      author: author?.trim().isNotEmpty == true ? author!.trim() : null,
+      subject: subject?.trim().isNotEmpty == true ? subject!.trim() : null,
+      keywords: keywords?.trim().isNotEmpty == true ? keywords!.trim() : null,
       creator: 'ScanVault (100% Offline)',
     );
 
@@ -92,51 +98,144 @@ class PdfExportService {
       }
     }
 
-    for (var i = 0; i < sources.length; i++) {
-      final compressed = _compressBytes(
-        sources[i],
-        maxDim: effMaxDim,
-        jpegQuality: effJpegQuality,
-      );
-      final imgMem = pw.MemoryImage(compressed.bytes);
+    final compressedList = sources
+        .map(
+          (src) => _compressBytes(
+            src,
+            maxDim: effMaxDim,
+            jpegQuality: effJpegQuality,
+          ),
+        )
+        .toList();
 
-      final format = _resolvePageFormat(
-        setup,
-        compressed.width,
-        compressed.height,
-      );
-      final marginPt = setup.marginMm * PdfPageFormat.mm;
+    final nUp = setup.pagesPerSheet;
+    final marginPt = setup.marginMm * PdfPageFormat.mm;
+    final totalSheets =
+        compressedList.isEmpty ? 0 : (compressedList.length + nUp.count - 1) ~/ nUp.count;
 
-      pdf.addPage(
-        pw.Page(
-          pageFormat: format,
-          margin: pw.EdgeInsets.all(marginPt),
-          build: (pw.Context ctx) {
-            return pw.Column(
-              children: [
-                pw.Expanded(
-                  child: pw.Center(
-                    child: pw.Image(imgMem, fit: pw.BoxFit.contain),
-                  ),
-                ),
-                if (setup.showPageNumbers) ...[
-                  pw.SizedBox(height: 4),
-                  pw.Align(
-                    alignment: pw.Alignment.centerRight,
-                    child: pw.Text(
-                      'Page ${i + 1} of ${sources.length}',
-                      style: const pw.TextStyle(
-                        fontSize: 9,
-                        color: PdfColors.grey700,
-                      ),
+    if (nUp == PagesPerSheet.one) {
+      for (var i = 0; i < compressedList.length; i++) {
+        final compressed = compressedList[i];
+        final imgMem = pw.MemoryImage(compressed.bytes);
+        final format = _resolvePageFormat(
+          setup,
+          compressed.width,
+          compressed.height,
+        );
+
+        pdf.addPage(
+          pw.Page(
+            pageFormat: format,
+            margin: pw.EdgeInsets.all(marginPt),
+            build: (pw.Context ctx) {
+              return pw.Column(
+                children: [
+                  pw.Expanded(
+                    child: pw.Center(
+                      child: pw.Image(imgMem, fit: pw.BoxFit.contain),
                     ),
                   ),
+                  if (setup.showPageNumbers) ...[
+                    pw.SizedBox(height: 4),
+                    pw.Align(
+                      alignment: pw.Alignment.centerRight,
+                      child: pw.Text(
+                        'Page ${i + 1} of ${compressedList.length}',
+                        style: const pw.TextStyle(
+                          fontSize: 9,
+                          color: PdfColors.grey700,
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
-            );
-          },
-        ),
+              );
+            },
+          ),
+        );
+      }
+    } else {
+      final cols = nUp.cols;
+      final rows = nUp.rows;
+      final sheetFormat = _resolvePageFormat(
+        setup.sizePreset == PageSizePreset.autoFit
+            ? setup.copyWith(sizePreset: PageSizePreset.a4)
+            : setup,
+        2100,
+        2970,
       );
+
+      for (var sheetIdx = 0; sheetIdx < totalSheets; sheetIdx++) {
+        final start = sheetIdx * nUp.count;
+        final end = (start + nUp.count) < compressedList.length
+            ? start + nUp.count
+            : compressedList.length;
+        final slice = compressedList.sublist(start, end);
+
+        pdf.addPage(
+          pw.Page(
+            pageFormat: sheetFormat,
+            margin: pw.EdgeInsets.all(marginPt),
+            build: (pw.Context ctx) {
+              return pw.Column(
+                children: [
+                  pw.Expanded(
+                    child: pw.Column(
+                      children: List.generate(rows, (r) {
+                        return pw.Expanded(
+                          child: pw.Row(
+                            children: List.generate(cols, (c) {
+                              final idx = r * cols + c;
+                              final cellChild = idx < slice.length
+                                  ? pw.Padding(
+                                      padding: const pw.EdgeInsets.all(4),
+                                      child: pw.Center(
+                                        child: pw.Image(
+                                          pw.MemoryImage(slice[idx].bytes),
+                                          fit: pw.BoxFit.contain,
+                                        ),
+                                      ),
+                                    )
+                                  : pw.SizedBox();
+                              return pw.Expanded(
+                                child: pw.Container(
+                                  margin: const pw.EdgeInsets.all(3),
+                                  decoration: setup.showCutGuides
+                                      ? pw.BoxDecoration(
+                                          border: pw.Border.all(
+                                            color: PdfColors.grey400,
+                                            width: 0.6,
+                                          ),
+                                        )
+                                      : null,
+                                  child: cellChild,
+                                ),
+                              );
+                            }),
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
+                  if (setup.showPageNumbers) ...[
+                    pw.SizedBox(height: 4),
+                    pw.Align(
+                      alignment: pw.Alignment.centerRight,
+                      child: pw.Text(
+                        'Sheet ${sheetIdx + 1} of $totalSheets',
+                        style: const pw.TextStyle(
+                          fontSize: 9,
+                          color: PdfColors.grey700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
+        );
+      }
     }
 
     return pdf.save();
@@ -149,6 +248,9 @@ class PdfExportService {
     ScanDocument document, {
     required int maxBytes,
     String? password,
+    String? author,
+    String? subject,
+    String? keywords,
     List<ScanPage>? customPages,
     List<Uint8List>? rawPageImages,
   }) async {
@@ -175,6 +277,9 @@ class PdfExportService {
         maxDimOverride: dim,
         jpegQualityOverride: 24,
         password: password,
+        author: author,
+        subject: subject,
+        keywords: keywords,
         rawPageImages: sources,
       );
       final lowRes = PdfCompressionResult(
@@ -201,6 +306,9 @@ class PdfExportService {
           maxDimOverride: dim,
           jpegQualityOverride: mid,
           password: password,
+          author: author,
+          subject: subject,
+          keywords: keywords,
           rawPageImages: sources,
         );
         if (candidate.length <= maxBytes) {
@@ -224,6 +332,9 @@ class PdfExportService {
             document,
             quality: ExportQuality.low,
             password: password,
+            author: author,
+            subject: subject,
+            keywords: keywords,
             rawPageImages: sources,
           ),
           maxDim: ExportQuality.low.maxDim,
@@ -239,6 +350,9 @@ class PdfExportService {
     ExportQuality quality = ExportQuality.high,
     int? targetMaxBytes,
     String? password,
+    String? author,
+    String? subject,
+    String? keywords,
   }) async {
     Uint8List bytes;
     PdfCompressionResult? comp;
@@ -247,6 +361,9 @@ class PdfExportService {
         document,
         maxBytes: targetMaxBytes,
         password: password,
+        author: author,
+        subject: subject,
+        keywords: keywords,
       );
       bytes = comp.bytes;
     } else {
@@ -254,6 +371,9 @@ class PdfExportService {
         document,
         quality: quality,
         password: password,
+        author: author,
+        subject: subject,
+        keywords: keywords,
       );
     }
     final suffix = password != null && password.trim().isNotEmpty ? '_locked' : '';
@@ -270,12 +390,18 @@ class PdfExportService {
     ExportQuality quality = ExportQuality.high,
     int? targetMaxBytes,
     String? password,
+    String? author,
+    String? subject,
+    String? keywords,
   }) async {
     final res = await savePdfToDiskWithInfo(
       document,
       quality: quality,
       targetMaxBytes: targetMaxBytes,
       password: password,
+      author: author,
+      subject: subject,
+      keywords: keywords,
     );
     return res.path;
   }
@@ -286,12 +412,18 @@ class PdfExportService {
     ExportQuality quality = ExportQuality.high,
     int? targetMaxBytes,
     String? password,
+    String? author,
+    String? subject,
+    String? keywords,
   }) async {
     final res = await savePdfToDiskWithInfo(
       document,
       quality: quality,
       targetMaxBytes: targetMaxBytes,
       password: password,
+      author: author,
+      subject: subject,
+      keywords: keywords,
     );
     await SharePlus.instance.share(
       ShareParams(

@@ -8,6 +8,13 @@
 
 ScanVault replicates every core document scanning, classic computer vision enhancement, PDF management, annotation, and local vault feature of CamScanner—**strictly without AI, OCR cloud APIs, accounts, ads, or subscriptions.** Everything executes deterministically on-device.
 
+### What's New in v1.3.0
+- **CamScanner-Grade Auto Edge Detection & Capture-to-Crop Flow:** Multi-strategy classic CV detector (Canny + morphological closing, Otsu bright-paper segmentation, and border-median contrast with convexity/angle scoring), EMA-smoothed live viewfinder overlay aligned precisely to `CameraPreview` bounds, and automatic **Capture → Confirm 4-Corner Crop → Warp** flow in Single mode.
+- **N-Up PDF Layout (`1-up`, `2-up`, `4-up`, `6-up`):** Pack multiple pages per sheet with optional thin cut-guide borders.
+- **Bordered Status & Date Stamps:** One-tap `PAID`, `APPROVED`, `CONFIDENTIAL`, `COPY`, `RECEIVED`, `DRAFT`, `URGENT`, and dynamic today's date stamps.
+- **Printable Note Page Templates:** Insert crisp A4 Blank, Ruled, Grid, or Dotted sheets into any document or create a new notebook from Tools.
+- **Auto-Empty Trash & PDF Metadata:** Configurable trash retention (Never / 7 / 15 / 30 days) with countdown labels, plus optional Author, Subject, and Keywords metadata on exported PDFs.
+
 ### What's New in v1.2.0
 - **No Shadow Filter (`DocumentFilter.shadowRemoval`):** O(W×H) integral-image illumination-division filter that removes harsh phone shadows while keeping paper crisp.
 - **One-Tap Classic Auto-Deskew:** Horizontal projection-profile variance maximization over `-12°..+12°` straightens tilted text lines automatically.

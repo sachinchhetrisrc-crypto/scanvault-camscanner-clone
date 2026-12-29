@@ -575,6 +575,11 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
             onTap: () => _openAnnotate(MarkupTool.signature),
           ),
           _ToolAction(
+            icon: Icons.approval_rounded,
+            label: 'Stamp',
+            onTap: () => _openAnnotate(MarkupTool.stamp),
+          ),
+          _ToolAction(
             icon: Icons.branding_watermark_rounded,
             label: 'Watermark',
             onTap: _openWatermark,

@@ -19,6 +19,9 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
   int? _targetMaxBytes; // null = no limit; otherwise bytes (e.g. 200*1024)
   bool _encrypt = false;
   final _passwordCtrl = TextEditingController();
+  final _authorCtrl = TextEditingController();
+  final _subjectCtrl = TextEditingController();
+  final _keywordsCtrl = TextEditingController();
   bool _busy = false;
   String _status = '';
 
@@ -33,6 +36,9 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
   @override
   void dispose() {
     _passwordCtrl.dispose();
+    _authorCtrl.dispose();
+    _subjectCtrl.dispose();
+    _keywordsCtrl.dispose();
     super.dispose();
   }
 
@@ -64,11 +70,15 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
           ? _passwordCtrl.text.trim()
           : null;
 
+  String? _opt(TextEditingController c) =>
+      c.text.trim().isEmpty ? null : c.text.trim();
+
   String get _summaryLabel {
+    final nUp = widget.document.pageSetup.pagesPerSheet.label;
     if (_targetMaxBytes != null) {
-      return '${widget.document.pageCount} page(s) • Target ≤ ${FileStorageService.instance.formatBytes(_targetMaxBytes!)}';
+      return '${widget.document.pageCount}p ($nUp) • Target ≤ ${FileStorageService.instance.formatBytes(_targetMaxBytes!)}';
     }
-    return '${widget.document.pageCount} page(s) • ${_quality.label}';
+    return '${widget.document.pageCount}p ($nUp) • ${_quality.label}';
   }
 
   @override
@@ -170,13 +180,47 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
                   ),
                 ),
               ],
-              const SizedBox(height: 16),
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: const Text(
+                  'PDF Metadata (optional)',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                ),
+                children: [
+                  const SizedBox(height: 4),
+                  TextField(
+                    controller: _authorCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Author',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _subjectCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Subject',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _keywordsCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Keywords (comma-separated)',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+              ),
+              const SizedBox(height: 8),
               const Divider(),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: const CircleAvatar(child: Icon(Icons.visibility_rounded)),
                 title: const Text('Preview PDF'),
-                subtitle: const Text('Inspect pages, margins & page numbers'),
+                subtitle: const Text('Inspect pages, N-Up grid & margins'),
                 onTap: _busy
                     ? null
                     : () {
@@ -188,6 +232,9 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
                               quality: _quality,
                               targetMaxBytes: _targetMaxBytes,
                               password: _effectivePassword,
+                              author: _opt(_authorCtrl),
+                              subject: _opt(_subjectCtrl),
+                              keywords: _opt(_keywordsCtrl),
                             ),
                           ),
                         );
@@ -210,6 +257,9 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
                               quality: _quality,
                               targetMaxBytes: _targetMaxBytes,
                               password: _effectivePassword,
+                              author: _opt(_authorCtrl),
+                              subject: _opt(_subjectCtrl),
+                              keywords: _opt(_keywordsCtrl),
                             );
                             if (context.mounted) {
                               Navigator.of(context).pop();
@@ -248,6 +298,9 @@ class _ExportOptionsSheetState extends State<ExportOptionsSheet> {
                               quality: _quality,
                               targetMaxBytes: _targetMaxBytes,
                               password: _effectivePassword,
+                              author: _opt(_authorCtrl),
+                              subject: _opt(_subjectCtrl),
+                              keywords: _opt(_keywordsCtrl),
                             );
                             if (context.mounted) {
                               Navigator.of(context).pop();

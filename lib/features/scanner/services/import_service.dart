@@ -35,21 +35,28 @@ class ImportService {
     required Uint8List sourceBytes,
     DocumentFilter filter = DocumentFilter.magicColor,
     bool autoDetectCorners = false,
+    List<Offset>? overrideCorners,
   }) async {
     final pageId = _uuid.v4();
     final originalPath =
         await FileStorageService.instance.saveOriginalBytes(pageId, sourceBytes);
 
     List<Offset> corners = CvEngine.fullCorners;
-    if (autoDetectCorners) {
+    if (overrideCorners != null && overrideCorners.length == 4) {
+      corners = overrideCorners;
+    } else if (autoDetectCorners) {
       corners = await ImageFilters.detectCornersInIsolate(sourceBytes);
     }
+
+    final shouldCrop =
+        (overrideCorners != null && overrideCorners.length == 4) ||
+            autoDetectCorners;
 
     final processed = await ImageFilters.processInIsolate(
       ImageProcessRequest(
         sourceBytes: sourceBytes,
         filter: filter,
-        cropCorners: autoDetectCorners ? corners : null,
+        cropCorners: shouldCrop ? corners : null,
       ),
     );
     final processedPath = await FileStorageService.instance
@@ -77,17 +84,22 @@ class ImportService {
     bool isLocked = false,
     DocumentFilter filter = DocumentFilter.magicColor,
     bool autoDetectCorners = false,
+    List<List<Offset>?>? customCornersList,
   }) async {
     final docId = _uuid.v4();
     final now = DateTime.now();
     final pages = <ScanPage>[];
     for (var i = 0; i < imagesBytes.length; i++) {
+      final override = (customCornersList != null && i < customCornersList.length)
+          ? customCornersList[i]
+          : null;
       final page = await buildPageFromBytes(
         documentId: docId,
         orderIndex: i,
         sourceBytes: imagesBytes[i],
         filter: filter,
         autoDetectCorners: autoDetectCorners,
+        overrideCorners: override,
       );
       pages.add(page);
     }
@@ -110,15 +122,20 @@ class ImportService {
     required List<Uint8List> imagesBytes,
     DocumentFilter filter = DocumentFilter.magicColor,
     bool autoDetectCorners = false,
+    List<List<Offset>?>? customCornersList,
   }) async {
     var nextIndex = document.pages.length;
-    for (final bytes in imagesBytes) {
+    for (var i = 0; i < imagesBytes.length; i++) {
+      final override = (customCornersList != null && i < customCornersList.length)
+          ? customCornersList[i]
+          : null;
       final page = await buildPageFromBytes(
         documentId: document.id,
         orderIndex: nextIndex++,
-        sourceBytes: bytes,
+        sourceBytes: imagesBytes[i],
         filter: filter,
         autoDetectCorners: autoDetectCorners,
+        overrideCorners: override,
       );
       await DatabaseHelper.instance.insertPage(page);
     }

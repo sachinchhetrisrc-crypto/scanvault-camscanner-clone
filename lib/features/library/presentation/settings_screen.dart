@@ -327,6 +327,34 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ),
                 const Divider(height: 1),
                 ListTile(
+                  leading: const Icon(Icons.auto_delete_outlined),
+                  title: const Text('Auto-Empty Trash'),
+                  subtitle: Text(
+                    ref.watch(autoEmptyTrashDaysProvider) == 0
+                        ? 'Never automatically delete'
+                        : 'Purge after ${ref.watch(autoEmptyTrashDaysProvider)} days',
+                  ),
+                  trailing: DropdownButton<int>(
+                    value: ref.watch(autoEmptyTrashDaysProvider),
+                    underline: const SizedBox.shrink(),
+                    items: const [
+                      DropdownMenuItem(value: 0, child: Text('Never')),
+                      DropdownMenuItem(value: 7, child: Text('7 days')),
+                      DropdownMenuItem(value: 15, child: Text('15 days')),
+                      DropdownMenuItem(value: 30, child: Text('30 days')),
+                    ],
+                    onChanged: (v) async {
+                      if (v != null) {
+                        await ref
+                            .read(autoEmptyTrashDaysProvider.notifier)
+                            .setDays(v);
+                        await ref.read(documentsProvider.notifier).refresh();
+                      }
+                    },
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
                   leading: const Icon(Icons.storage_rounded),
                   title: const Text('Local Storage Used'),
                   trailing: Text(
@@ -358,7 +386,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'ScanVault v1.2.1',
+                          'ScanVault v1.3.0',
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                         SizedBox(height: 2),

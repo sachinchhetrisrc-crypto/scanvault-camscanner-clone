@@ -15,6 +15,7 @@ import '../../pdf_tools/presentation/split_pdf_screen.dart';
 import '../../pdf_tools/services/pdf_export_service.dart';
 import '../../scanner/presentation/scanner_screen.dart';
 import '../../scanner/services/import_service.dart';
+import '../services/template_page_service.dart';
 import 'page_editor_screen.dart';
 import 'page_setup_sheet.dart';
 
@@ -186,6 +187,49 @@ class _DocumentDetailScreenState extends ConsumerState<DocumentDetailScreen> {
                 Navigator.of(ctx).pop();
                 await ImportService.importFromGallery(appendToDocument: doc);
                 await ref.read(documentsProvider.notifier).refresh();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.note_add_rounded),
+              title: const Text('Insert Note Page'),
+              subtitle: const Text('Blank, Ruled, Grid, or Dotted A4 sheet'),
+              onTap: () async {
+                Navigator.of(ctx).pop();
+                final tpl = await showModalBottomSheet<NoteTemplate>(
+                  context: context,
+                  builder: (tCtx) => SafeArea(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Padding(
+                          padding: EdgeInsets.all(14),
+                          child: Text(
+                            'Choose Page Template',
+                            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        ...NoteTemplate.values.map(
+                          (t) => ListTile(
+                            leading: const Icon(Icons.description_outlined),
+                            title: Text(t.label),
+                            subtitle: Text(t.description),
+                            onTap: () => Navigator.of(tCtx).pop(t),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+                if (tpl != null) {
+                  final bytes = await TemplatePageService.generatePageBytes(tpl);
+                  await ImportService.appendPagesToDocument(
+                    document: doc,
+                    imagesBytes: [bytes],
+                    filter: DocumentFilter.original,
+                    autoDetectCorners: false,
+                  );
+                  await ref.read(documentsProvider.notifier).refresh();
+                }
               },
             ),
           ],
